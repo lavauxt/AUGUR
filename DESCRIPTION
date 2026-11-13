@@ -1,0 +1,39 @@
+Package: AUGUR
+Type: Package
+Title: Assessment of Unmatched Genomic Units vs Reference
+Version: 1.4.1
+Date: 2026-11-14
+Authors@R: person("AUGUR", "team", email = "augur@example.org", role = c("aut", "cre"))
+Description: AUGUR validates a sample VCF against a reference callset using
+    pure-R concordance statistics (TP/FN/FP, precision, recall, F1,
+    specificity). The HTML report mirrors the ECHO R package's tabbed layout
+    (https://github.com/lavauxt/ECHO), with interactive Plotly graphics and
+    searchable, sortable DT tables. The QC & metrics and Graphs tabs offer a
+    View menu (All callers or a single caller) with subtabs for a combined
+    SNV + INDEL view whose charts are computed over the pooled variants,
+    per-variant-type views and sample overview; metric tables are in
+    horizontal one-row-per-caller format. The legacy 'default' caller gets
+    no dedicated view (it stays in the All-callers aggregate) and the
+    combine_callers option (augur() argument or YAML defaults:combine_callers:)
+    merges specific callers into one computed view. The report is written
+    as a single self-contained HTML file (all widget scripts inlined).
+    A comprehensive PDF report is also produced via rmarkdown and an
+    available LaTeX engine.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends:
+    R (>= 4.2)
+Imports:
+    vcfR,
+    yaml,
+    data.table,
+    htmltools,
+    base64enc,
+    rmarkdown,
+    knitr,
+    plotly,
+    DT,
+    magrittr
+Suggests:
+    Rsamtools
+RoxygenNote: 7.3.1

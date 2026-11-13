@@ -1,0 +1,60 @@
+## =============================================================================
+## AUGUR run config — top-level user config
+## =============================================================================
+##
+## Launch with:
+##   devtools::load_all()
+##   augur(config_path = "config.yaml")
+##
+## Paths are resolved relative to the current working directory (i.e. the
+## package root when you run `augur()` from there). Override any path with
+## an absolute path if you want to run from elsewhere.
+##
+## The previous hard-coded constants are gone:
+##   DEFAULT_GENOME <- "/data/REF/hg19.fa"     -> defaults.genome_fasta
+##   DEFAULT_JSON   <- "/inst/extdata/REF.yaml" -> this file
+##
+## Schema:
+##   defaults:  genome_build / genome_fasta / bcftools_path / release / run_dir / genes
+##   genomes:   map of GRC build -> {label, fasta}
+##   references: list of {name, VCF, build?, description?}
+##   callers:   list of {name, pattern, description?}   ({sample} is expanded)
+
+defaults:
+  genome_build: GRC37              # GRC37 = hg19, GRC38 = hg38
+  genome_fasta: data/REF/hg19.fa   # bgzipped + .fai + .gzi
+  bcftools_path: bcftools
+  release: AUGUR 1.4.1
+  run_dir: data                    # one sub-folder per sample (INPUT)
+  genes: data/genes.bed            # target intervals BED
+  results_dir: results             # all outputs land here (HTML, PDF, TSV, graphs)
+  # combine_callers: merge specific callers into ONE computed view —
+  # each group's variant sets are pooled per variant type (union semantics)
+  # and every metric / chart / table is recomputed over the pooled variants.
+  # Uncomment to merge the two example callers into a "default + gatk" view:
+  #   combine_callers:
+  #     - [default, gatk]
+  # Or pass it from R: augur(config_path = "...",
+  #                         combine_callers = list(c("default", "gatk")))
+
+genomes:
+  GRC37:
+    label: "GRCh37 / hg19"
+    fasta: data/REF/hg19.fa
+  GRC38:
+    label: "GRCh38 / hg38"
+    fasta: /data/REF/hg38.fa       # override per site
+
+references:
+  - name: SNV_high_stringency
+    VCF:  data/REF/reference_control.vcf
+    build: GRC37
+    description: "Example reference callset -- SNV + INDEL truth for NA12878."
+
+callers:
+  - name: default
+    pattern: "{sample}.final.vcf"
+    description: "Default caller (e.g. STARK final VCF)."
+  - name: gatk
+    pattern: "{sample}.gatk.vcf"
+    description: "Second caller for cross-caller concordance."
