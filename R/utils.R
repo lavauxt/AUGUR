@@ -31,7 +31,19 @@ pct <- function(num, den) {
 #' @noRd
 bed_length <- function(bed) {
   if (is.null(bed) || nrow(bed) == 0L) return(0)
-  sum(as.numeric(bed$end) - as.numeric(bed$start), na.rm = TRUE)
+  chr <- as.character(bed$chr)
+  s <- as.numeric(bed$start); e <- as.numeric(bed$end)
+  if (is.null(bed$chr)) return(sum(e - s, na.rm = TRUE))
+  ok <- !is.na(s) & !is.na(e) & e > s
+  chr <- chr[ok]; s <- s[ok]; e <- e[ok]
+  if (length(s) == 0L) return(0)
+  # Union length: overlapping intervals are counted once. After sorting, an
+  # interval only adds the part lying beyond the furthest end seen so far
+  # on the same chromosome.
+  o <- order(chr, s, e)
+  chr <- chr[o]; s <- s[o]; e <- e[o]
+  prev_end <- stats::ave(e, chr, FUN = function(v) c(-Inf, utils::head(cummax(v), -1L)))
+  sum(pmax(0, e - pmax(s, prev_end)))
 }
 
 #' Normalise chromosome names to a reference style
@@ -93,7 +105,9 @@ parse_tags <- function(tag_file_text) {
 #'   genome_build: GRC37            # GRC37 = hg19, GRC38 = hg38
 #'   genome_fasta: /data/REF/hg19.fa
 #'   bcftools_path: bcftools
-#'   release: AUGUR 1.4.1
+#'   release: AUGUR 1.7.0
+#'   compare_vaf: true              # optional VAF comparison (needs a VAF in both VCFs)
+#'   vaf_field: auto                # or AF / FORMAT:VAF / {sample: AF, reference: VAF}
 #'
 #' genomes:
 #'   GRC37: { label: "GRCh37 / hg19", fasta: /data/REF/hg19.fa }
@@ -158,6 +172,16 @@ read_registry <- function(path) {
 #' GRC37 == hg19, GRC38 == hg38 — the tool is build-aware so a single install
 #' can validate against either reference.
 #'
+#' `pr_curve` (default FALSE) adds the precision-recall chart to the graphs;
+#' `max_variant_rows` (default 5000) caps the rows of the missing / found
+#' variant tables of the HTML report (full lists always go to TSV).
+#' `compare_vaf` (default TRUE) and `vaf_field` (default "auto") control the
+#' OPTIONAL VAF comparison (see extra_metrics.R): it only runs when a
+#' VAF-like field exists in both the sample and the reference VCF, and
+#' `compare_vaf: false` switches it off entirely. `vaf_field` may be a
+#' field name (`AF`, `FORMAT:VAF`, `INFO:AF`, ...), a list of candidates, or
+#' a map `{sample: AF, reference: VAF}` when the two VCFs name it differently.
+#'
 #' `combine_callers` is passed through unchanged (NULL, a bare character
 #' vector = one group, or a list of groups) so the YAML
 #' `defaults: combine_callers:` entry reaches `write_report()`; it is
@@ -175,16 +199,52 @@ resolve_defaults <- function(cfg, build_override = NULL) {
     fasta <- as.character(genome_map$fasta)
   }
   fasta <- fasta %||% cfg$defaults$genome_fasta
+  # An explicit `fasta` argument (see apply_overrides()) beats the YAML map.
+  fasta <- cfg$defaults$genome_fasta_override %||% fasta
 
   list(
     genome_build  = as.character(build),
     genome_fasta  = as.character(fasta %||% ""),
     bcftools_path = as.character(cfg$defaults$bcftools_path %||% "bcftools"),
-    release       = as.character(cfg$defaults$release %||% "AUGUR 1.4.1"),
+    release       = as.character(cfg$defaults$release %||% "AUGUR 1.7.0"),
     results_dir   = as.character(cfg$defaults$results_dir %||% "results"),
     yaml_path     = attr(cfg, "yaml_path") %||% "",
-    combine_callers = cfg$defaults$combine_callers
+    combine_callers = cfg$defaults$combine_callers,
+    compare_vaf   = !isFALSE(cfg$defaults$compare_vaf),
+    vaf_field     = cfg$defaults$vaf_field %||% "auto",
+    # Precision-recall chart: off by default (the AUPRC metric is always
+    # computed; only the curve itself is optional).
+    pr_curve      = isTRUE(cfg$defaults$pr_curve),
+    # Cap of rows per missing / found variant table in the HTML report
+    # (the full lists are always written to TSV); <= 0 means no cap.
+    max_variant_rows = suppressWarnings(
+      as.numeric(cfg$defaults$max_variant_rows %||% 5000))
   )
+}
+
+#' Locate the YAML config
+#'
+#' An existing path is used as is. A bare `"config.yaml"` that does not exist
+#' in the working directory falls back to the default config shipped with
+#' the package (`inst/config.yaml`), so `augur(config_path = "config.yaml")`
+#' works from anywhere. Any other missing path is an error.
+#' @noRd
+resolve_config_path <- function(path = NULL) {
+  if (is.null(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+    path <- "config.yaml"
+  }
+  if (file.exists(path)) return(path)
+  if (identical(path, "config.yaml")) {
+    cand <- c(system.file("config.yaml", package = "AUGUR"),
+              file.path("inst", "config.yaml"))
+    cand <- cand[nzchar(cand) & file.exists(cand)]
+    if (length(cand) > 0L) {
+      cqi_log("No ./config.yaml here: using the packaged default config ",
+              cand[1L])
+      return(cand[1L])
+    }
+  }
+  stop("Config file not found: ", path, call. = FALSE)
 }
 
 #' Human-readable labels of the `combine_callers` groups (for logging)
@@ -282,13 +342,12 @@ discover_callers <- function(sample_dir, sample, ref_data, log_file = NULL) {
 #' Find `<sample>.final.vcf.gz` anywhere under the sample folder (legacy)
 #' @noRd
 find_sample_vcf <- function(sample_dir, sample) {
-  patterns <- c(
-    paste0("^", sample, "\\.final\\.vcf\\.gz$"),
-    paste0("^", sample, "\\.final\\.vcf$")
-  )
-  for (pat in patterns) {
-    hits <- list.files(sample_dir, pattern = pat,
-                       recursive = TRUE, full.names = TRUE)
+  # Exact file names (sample names may contain regex metacharacters such as
+  # "." or "+", so no pattern is built from them).
+  wanted <- paste0(sample, c(".final.vcf.gz", ".final.vcf"))
+  all_files <- list.files(sample_dir, recursive = TRUE, full.names = TRUE)
+  for (w in wanted) {
+    hits <- all_files[basename(all_files) == w]
     if (length(hits)) return(hits[1])
   }
   NULL
@@ -337,17 +396,24 @@ merge_bed_files <- function(paths) {
 
 #' Resolve the intervals used for a sample/tag
 #'
-#' Three cases, in order:
-#'  * `--genes a.bed,b.bed` : merge and sort several BED files;
-#'  * `--genes a.bed`       : use that single BED file;
-#'  * no `--genes`           : look for `<sample>.*.genes` or `<sample>.bed`
-#'                             anywhere under the sample folder.
+#' Four cases, in order:
+#'  * several BED files (a vector, or `a.bed,b.bed`): merged and sorted;
+#'  * one BED file: used as is;
+#'  * no BED given: look for `<sample>.*.genes` or `<sample>.bed` under the
+#'    sample folder (directory mode only);
+#'  * nothing found: returns `NULL` -- the BED is OPTIONAL. All variants are
+#'    then compared, and the TN-based metrics (specificity, NPV, MCC, ...)
+#'    are reported as NA since no negative class can be defined.
 #' @noRd
 prepare_intervals <- function(sample, bed_arg, run_dir, out_dir, datefile) {
-  if (!is.null(bed_arg) && nzchar(bed_arg)) {
+  bed_arg <- bed_arg[!is.na(bed_arg) & nzchar(bed_arg)]
+  if (length(bed_arg) > 1L) bed_arg <- paste(bed_arg, collapse = ",")
+  if (length(bed_arg) == 1L) {
     if (grepl(",", bed_arg, fixed = TRUE)) {
       files <- strsplit(bed_arg, ",", fixed = TRUE)[[1]]
-      files <- files[nzchar(files)]
+      files <- trimws(files[nzchar(files)])
+      missing <- files[!file.exists(files)]
+      if (length(missing)) stop("BED file not found: ", missing[1L], call. = FALSE)
       out   <- file.path(out_dir, sprintf("AUGUR.%s.intervals.genes.bed", datefile))
       merged <- merge_bed_files(files)
       if (nrow(merged) == 0L) stop("Gene file empty: ", out, call. = FALSE)
@@ -359,11 +425,15 @@ prepare_intervals <- function(sample, bed_arg, run_dir, out_dir, datefile) {
   }
 
   sample_dir <- file.path(run_dir, sample)
-  patterns <- c(paste0("^", sample, "\\..*\\.genes$"), paste0("^", sample, "\\.bed$"))
-  for (pat in patterns) {
-    hits <- list.files(sample_dir, pattern = pat, recursive = TRUE, full.names = TRUE)
-    hits <- hits[!grepl("list", basename(hits), ignore.case = TRUE)]
-    if (length(hits)) return(hits[1])
+  if (dir.exists(sample_dir)) {
+    all_files <- list.files(sample_dir, recursive = TRUE, full.names = TRUE)
+    b <- basename(all_files)
+    is_genes <- startsWith(b, paste0(sample, ".")) & endsWith(b, ".genes")
+    is_bed   <- b == paste0(sample, ".bed")
+    for (hits in list(all_files[is_genes], all_files[is_bed])) {
+      hits <- hits[!grepl("list", basename(hits), ignore.case = TRUE)]
+      if (length(hits)) return(hits[1])
+    }
   }
-  stop("No BED or GENES file found", call. = FALSE)
+  NULL
 }

@@ -138,7 +138,7 @@ subset_vcf_by_keys <- function(vcf, keys) {
 #' Used when pooling the variant sets of several callers into one combined
 #' caller view (the `combine_callers` report option): variants shared by
 #' multiple callers count once (union semantics), so every pooled chart --
-#' ROC / PR sweep, histograms, Venn counts -- is computed over the union.
+#' PR sweep, histograms, Venn counts -- is computed over the union.
 #' @noRd
 dedup_vcf_by_keys <- function(vcf) {
   if (is.null(vcf) || nrow(vcf@fix) == 0L) return(vcf)

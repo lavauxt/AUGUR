@@ -46,9 +46,18 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
         file = parent_log, append = TRUE)
   }
 
+  # The BED is OPTIONAL: without it every variant is compared and the
+  # TN-based metrics (specificity, NPV, MCC, ...) are NA.
   genes <- prepare_intervals(sample, genes_arg, run_dir, cqi_dir, datefile)
-  cqi_log(sprintf("Filter interval on: %s", genes), log_file = report_log)
-  bed <- read_bed(genes)
+  bed <- if (is.null(genes)) NULL else read_bed(genes)
+  total_sites <- if (is.null(bed)) NA_real_ else bed_length(bed)
+  if (is.null(bed)) {
+    cqi_log("No BED given: comparing all variants; specificity, NPV, MCC and ",
+            "balanced accuracy need a BED (negative class) and will be NA.",
+            level = "WARN", log_file = report_log)
+  } else {
+    cqi_log(sprintf("Filter interval on: %s", genes), log_file = report_log)
+  }
 
   # ---- raw counts before interval filtering --------------------------------
   ref_full <- read_vcf(ref_vcf_path)
@@ -59,8 +68,8 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
           log_file = report_log)
 
   # ---- interval filtering --------------------------------------------------
-  ref_f <- filter_vcf_to_intervals(ref_full, bed)
-  sam_f <- filter_vcf_to_intervals(sam_full, bed)
+  ref_f <- if (is.null(bed)) ref_full else filter_vcf_to_intervals(ref_full, bed)
+  sam_f <- if (is.null(bed)) sam_full else filter_vcf_to_intervals(sam_full, bed)
 
   # ---- split by type + native graphs + concordance statistics --------------
   ref_split <- split_by_type(ref_f)
@@ -68,9 +77,11 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
   metrics_for_caller <- list()
 
   graphs_dir <- file.path(cqi_dir, "graphs")
-  write_graphs(ref_split, sam_split, graphs_dir, sample, tag, caller,
-               total_sites = as.integer(bed_length(bed)),
-               ref_vcf_full = ref_f, sam_vcf_full = sam_f)
+
+  # Optional VAF comparison (compare_vaf / vaf_field in the YAML defaults):
+  # only runs when a VAF-like field exists in BOTH the sample and the
+  # reference VCF.
+  vaf_opts <- vaf_opts_from_defaults(defaults)
 
   # ---- per-type metrics ---------------------------------------------------
   for (vtype in c("SNV", "INDEL")) {
@@ -98,11 +109,15 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
       if (!identical(norm_sam, sam_tmp)) sam_t <- read_vcf(norm_sam)
     }
 
-    cmp <- calculate_metrics(
-      vtype, ref_t, sam_t, bed, genes, raw_ref_n, raw_sam_n, report_tsv,
-      caller = caller
+    cmp <- compare_variant_sets(ref_t, sam_t)
+    st <- concordance_stats_full(
+      cmp, total_sites = total_sites,
+      ref_vcf = ref_t, sam_vcf = sam_t, vaf_opts = vaf_opts
     )
-    st <- concordance_stats(cmp, total_sites = as.integer(bed_length(bed)))
+    calculate_metrics(
+      vtype, ref_t, sam_t, bed, genes, raw_ref_n, raw_sam_n, report_tsv,
+      caller = caller, st = st
+    )
     metrics_for_caller[[vtype]] <- list(
       caller           = caller,
       cmp              = cmp,
@@ -130,6 +145,48 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
     }
   }
 
+  # ---- complete missing / found variant lists (TSV) ----------------------
+  # The HTML report shows capped, truncated versions of the same tables.
+  variant_tsv <- tryCatch({
+    vl <- variant_lists(metrics_for_caller)
+    write_variant_tsv(vl, cqi_dir, caller)
+  }, error = function(e) {
+    cqi_log("Variant lists skipped: ", conditionMessage(e), level = "WARN",
+            log_file = report_log)
+    character()
+  })
+
+  # ---- VAF comparison status (one log line per caller) -------------------
+  if (isTRUE(vaf_opts$enabled)) {
+    vaf_msgs <- vapply(c("SNV", "INDEL"), function(v) {
+      x <- metrics_for_caller[[v]]$stats$vaf
+      if (isTRUE(x$available)) {
+        sprintf("%s: %s (sample) vs %s (reference), %d shared variants",
+                v, x$sam_source, x$ref_source, x$n)
+      } else {
+        sprintf("%s: skipped (%s)", v, x$reason %||% "not available")
+      }
+    }, character(1L))
+    cqi_log("VAF comparison -- ", paste(vaf_msgs, collapse = "; "),
+            log_file = report_log)
+  } else {
+    cqi_log("VAF comparison disabled (compare_vaf: false)",
+            log_file = report_log)
+  }
+  pooled <- tryCatch(pool_variant_stats(metrics_for_caller),
+                     error = function(e) NULL)
+  vaf_by_type <- list(
+    SNV         = metrics_for_caller$SNV$stats$vaf,
+    INDEL       = metrics_for_caller$INDEL$stats$vaf,
+    `SNV+INDEL` = pooled$stats$vaf
+  )
+
+  # ---- Static graphs (PDF) ------------------------------------------------
+  write_graphs(ref_split, sam_split, graphs_dir, sample, tag, caller,
+               total_sites = total_sites,
+               ref_vcf_full = ref_f, sam_vcf_full = sam_f,
+               vaf_by_type = vaf_by_type, pr_curve = defaults$pr_curve)
+
   # ---- Plotly widgets for the HTML report --------------------------------
   # Built from the post-norm per-type VCFs (same data shown in the metrics
   # tables) so the interactive graphs agree with the static PDFs.
@@ -143,9 +200,10 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
   )
   plotly_graphs <- build_plotly_graphs(
     ref_split = norm_ref_split, sam_split = norm_sam_split,
-    caller = caller, total_sites = as.integer(bed_length(bed)),
+    caller = caller, total_sites = total_sites,
     ref_vcf_full = ref_f, sam_vcf_full = sam_f,
-    sample = sample, tag = tag
+    sample = sample, tag = tag, vaf_by_type = vaf_by_type,
+    pr_curve = defaults$pr_curve
   )
 
   list(
@@ -158,6 +216,9 @@ process_caller <- function(run_dir, sample, tag, caller, sam_vcf_path,
     report_log     = report_log,
     graphs_dir     = graphs_dir,
     bed_path       = genes,
+    sam_vcf_path   = sam_vcf_path,
+    ref_vcf_path   = ref_vcf_path,
+    variant_tsv    = variant_tsv,
     metrics        = metrics_for_caller,
     plotly_graphs  = plotly_graphs
   )
@@ -223,12 +284,20 @@ process_tag <- function(run_dir, sample, tag, ref_data, defaults,
 #'   Falls back to `defaults$combine_callers` from the YAML. The members'
 #'   variant sets are pooled per variant type (union semantics) and every
 #'   metric / chart / table is recomputed over the pooled variants.
+#' @param cfg_overrides Optional list of `defaults:` entries that replace the
+#'   YAML's own (used by [augur()] to apply its explicit arguments).
 #' @return Invisibly a list with `n_completed`, `results` (per caller).
 #' @export
 run_cqi <- function(run_dir, genes = NULL, json = NULL, genome = NULL,
                     build = NULL, results_dir = NULL,
-                    combine_callers = NULL) {
+                    combine_callers = NULL, cfg_overrides = NULL) {
   datefile <- format(Sys.time(), "%Y%m%d-%H%M%S")
+
+  # A bare "config.yaml" that is not in the working directory resolves to the
+  # packaged default (inst/config.yaml), as in augur().
+  if (identical(json, "config.yaml") && !file.exists(json)) {
+    json <- resolve_config_path(json)
+  }
 
   # YAML registry path — defaults to the in-package extdata file.
   json_path <- json %||% system.file("extdata", "REF.yaml",
@@ -243,6 +312,10 @@ run_cqi <- function(run_dir, genes = NULL, json = NULL, genome = NULL,
   }
 
   ref_data  <- read_registry(json_path)
+  if (!is.null(cfg_overrides)) {
+    ref_data$defaults <- utils::modifyList(ref_data$defaults %||% list(),
+                                           cfg_overrides)
+  }
   defaults  <- resolve_defaults(ref_data, build_override = build)
   defaults$yaml_path <- json_path
   if (!is.null(genome) && nzchar(genome)) {
@@ -353,7 +426,9 @@ run_cqi <- function(run_dir, genes = NULL, json = NULL, genome = NULL,
 #' @export
 cqi_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
   opts <- list(run = NULL, genes = NULL, json = NULL, genome = NULL,
-               build = NULL, combine = NULL, release = FALSE, help = FALSE)
+               build = NULL, combine = NULL, release = FALSE, help = FALSE,
+               vcf = NULL, ref = NULL, out = NULL, sample = NULL,
+               no_vaf = FALSE)
 
   i <- 1L
   while (i <= length(args)) {
@@ -361,8 +436,13 @@ cqi_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
     if (a %in% c("-h", "--help"))      { opts$help <- TRUE;    i <- i + 1L; next }
     if (a %in% c("-n", "--release"))   { opts$release <- TRUE; i <- i + 1L; next }
     if (a %in% c("-r", "--run"))       { opts$run <- args[i + 1L];    i <- i + 2L; next }
-    if (a %in% c("-g", "--genes"))     { opts$genes <- args[i + 1L];  i <- i + 2L; next }
-    if (a %in% c("-j", "--json"))      { opts$json <- args[i + 1L];   i <- i + 2L; next }
+    if (a %in% c("-g", "--genes", "--bed")) { opts$genes <- args[i + 1L];  i <- i + 2L; next }
+    if (a %in% c("-j", "--json", "--config")) { opts$json <- args[i + 1L]; i <- i + 2L; next }
+    if (a %in% c("-v", "--vcf"))       { opts$vcf <- c(opts$vcf, strsplit(args[i + 1L], ",", fixed = TRUE)[[1L]]); i <- i + 2L; next }
+    if (a %in% c("-R", "--ref", "--reference")) { opts$ref <- args[i + 1L]; i <- i + 2L; next }
+    if (a %in% c("-O", "--out"))       { opts$out <- args[i + 1L];    i <- i + 2L; next }
+    if (a == "--sample")                 { opts$sample <- args[i + 1L]; i <- i + 2L; next }
+    if (a == "--no-vaf")                 { opts$no_vaf <- TRUE;         i <- i + 1L; next }
     if (a %in% c("-o", "--genome"))    { opts$genome <- args[i + 1L]; i <- i + 2L; next }
     if (a %in% c("-b", "--build"))     { opts$build <- args[i + 1L];  i <- i + 2L; next }
     if (a %in% c("-c", "--combine"))   {
@@ -376,11 +456,20 @@ cqi_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
   }
 
   if (opts$help) {
-    cat("AUGUR 1.4.1 — Assessment of Unmatched Genomic Units vs Reference\n",
+    cat("AUGUR 1.7.0 — Assessment of Unmatched Genomic Units vs Reference\n",
         "Usage: Rscript -e 'AUGUR::cqi_cli()' -- [options]\n",
+        "Direct mode (no YAML needed): a list of VCFs vs ONE comparator\n",
+        "  -v, --vcf     Sample VCF(s), comma-separated; `name=path` names a caller;\n",
+        "                the option can be repeated\n",
+        "  -R, --ref     Comparator (truth / reference) VCF\n",
+        "  -O, --out     Output folder (default: results)\n",
+        "      --sample  Run label (default: comparison)\n",
+        "      --no-vaf  Disable the optional VAF comparison\n",
+        "Directory mode (YAML describes references and callers)\n",
         "  -r, --run     Run directory\n",
-        "  -g, --genes   BED/genes file (several files: comma-separated)\n",
-        "  -j, --json    YAML registry (.yaml/.yml) — defaults, references and callers\n",
+        "  -j, --json    YAML registry / defaults (.yaml/.yml; alias --config)\n",
+        "Both modes\n",
+        "  -g, --genes   BED/genes file (OPTIONAL; several files: comma-separated)\n",
         "  -o, --genome  Reference genome FASTA (with .fai) — overrides defaults$genome_fasta\n",
         "  -b, --build   Genome build override (GRC37=hg19, GRC38=hg38)\n",
         "  -c, --combine Combine callers into ONE view (comma-separated names;\n",
@@ -392,18 +481,34 @@ cqi_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
   }
 
   if (opts$release) {
-    cat("# AUGUR 1.4.1: Assessment of Unmatched Genomic Units vs Reference\n",
+    cat("# AUGUR 1.7.0: Assessment of Unmatched Genomic Units vs Reference\n",
         "# YAML-driven config (ECHO-style) · GRC37/GRC38 build-aware · multi-caller\n",
         "# Native R graphics and concordance statistics - no external tools required\n")
     return(invisible(0L))
   }
 
+  if (!is.null(opts$vcf) || !is.null(opts$ref)) {
+    # direct mode: list of VCFs vs one comparator, YAML optional
+    vcfs <- opts$vcf
+    named <- grepl("^[^=/\\\\]+=.+$", vcfs)
+    nm <- ifelse(named, sub("=.*$", "", vcfs), "")
+    vcfs <- ifelse(named, sub("^[^=]*=", "", vcfs), vcfs)
+    names(vcfs) <- nm
+    res <- augur(vcfs = vcfs, reference = opts$ref, config_path = opts$json,
+                 genes = opts$genes, sample = opts$sample, build = opts$build,
+                 fasta = opts$genome, results_dir = opts$out,
+                 compare_vaf = if (opts$no_vaf) FALSE else NULL,
+                 combine_callers = opts$combine)
+    return(invisible(res))
+  }
+
   if (is.null(opts$run)) {
-    stop("No run directory specified", call. = FALSE)
+    stop("No run directory (--run) and no VCFs (--vcf / --ref) specified",
+         call. = FALSE)
   }
 
   res <- run_cqi(opts$run, genes = opts$genes, json = opts$json,
                  genome = opts$genome, build = opts$build,
-                 combine_callers = opts$combine)
+                 results_dir = opts$out, combine_callers = opts$combine)
   invisible(res)
 }

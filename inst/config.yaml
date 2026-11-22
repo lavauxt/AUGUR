@@ -1,3 +1,9 @@
+# This is the DEFAULT config shipped with the package (inst/config.yaml):
+#   augur(config_path = "config.yaml")     # or simply augur()
+# uses ./config.yaml when it exists in the working directory, and this file
+# otherwise. A YAML is OPTIONAL in direct mode: augur(vcfs = c(...),
+# reference = "truth.vcf.gz") compares a list of VCFs to one comparator with
+# no config at all.
 ## =============================================================================
 ## AUGUR run config — top-level user config
 ## =============================================================================
@@ -24,10 +30,27 @@ defaults:
   genome_build: GRC37              # GRC37 = hg19, GRC38 = hg38
   genome_fasta: data/REF/hg19.fa   # bgzipped + .fai + .gzi
   bcftools_path: bcftools
-  release: AUGUR 1.4.1
+  release: AUGUR 1.7.0
   run_dir: data                    # one sub-folder per sample (INPUT)
   genes: data/genes.bed            # target intervals BED
   results_dir: results             # all outputs land here (HTML, PDF, TSV, graphs)
+  # Optional VAF comparison between the sample and the reference VCF. It only
+  # runs when a VAF-like field exists in BOTH VCFs (otherwise it is silently
+  # skipped); the field used on each side is reported next to the numbers.
+  #   compare_vaf: false              -> switch it off entirely
+  #   vaf_field: auto                 -> FORMAT:VAF, FORMAT:AF, FORMAT:FREQ,
+  #                                      INFO:VAF, FORMAT:AD (alt/total), INFO:AF
+  #   vaf_field: AF                   -> one name for both VCFs (FORMAT then INFO)
+  #   vaf_field: INFO:AF              -> explicit location (FORMAT: / INFO: prefix)
+  #   vaf_field: {sample: AF, reference: VAF}   -> different names per VCF
+  compare_vaf: true
+  vaf_field: auto
+  # Precision-recall chart in the Graphs tab: hidden by default (the AUPRC
+  # metric is always reported). Set to true to draw it.
+  pr_curve: false
+  # Rows shown per "Missing" / "Found" variant table of the HTML report
+  # (0 = no cap). The complete lists are always written to TSV.
+  max_variant_rows: 5000
   # combine_callers: merge specific callers into ONE computed view —
   # each group's variant sets are pooled per variant type (union semantics)
   # and every metric / chart / table is recomputed over the pooled variants.

@@ -57,6 +57,22 @@ test_that("variant key comparison finds shared / missing / noise", {
   expect_equal(cmp$noise,    1L)
 })
 
+test_that("duplicate records do not inflate EXPECTED / FOUND", {
+  txt <- function(rows) {
+    f <- tempfile(fileext = ".vcf")
+    writeLines(c("##fileformat=VCFv4.2",
+                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO", rows), f)
+    vcfR::read.vcfR(f, verbose = FALSE)
+  }
+  ref <- txt(c("chr1\t100\t.\tA\tG\t.\tPASS\t.",
+               "chr1\t100\t.\tA\tG\t.\tPASS\t."))     # same record twice
+  sam <- txt("chr1\t100\t.\tA\tG\t.\tPASS\t.")
+  cmp <- AUGUR:::compare_variant_sets(ref, sam)
+  expect_equal(cmp$expected, 1L)
+  expect_equal(cmp$positive, 1L)
+  expect_equal(cmp$missing, 0L)
+})
+
 test_that("reference_vcf resolves /STARK prefix correctly", {
   ref_data <- list(CQI = list(
     list(name = "A", VCF = "/STARK/db/A.vcf.gz"),
@@ -105,6 +121,24 @@ test_that("bed_length sums end - start", {
   expect_equal(AUGUR:::bed_length(bed), 250)
   expect_equal(AUGUR:::bed_length(NULL), 0)
   expect_equal(AUGUR:::bed_length(data.frame()), 0)
+})
+
+test_that("bed_length counts overlapping intervals once", {
+  bed <- data.frame(chr = c("chr1", "chr1", "chr1", "chr2"),
+                    start = c(100L, 150L, 120L, 100L),
+                    end   = c(200L, 250L, 180L, 150L),
+                    stringsAsFactors = FALSE)
+  # chr1: [100, 250) = 150 (the third interval is nested), chr2: 50
+  expect_equal(AUGUR:::bed_length(bed), 200)
+  # input order must not matter
+  expect_equal(AUGUR:::bed_length(bed[c(4, 2, 3, 1), ]), 200)
+})
+
+test_that("bed_length does not overflow on genome-scale BEDs", {
+  bed <- data.frame(chr = "chr1", start = 0L, end = 2000000000L,
+                    stringsAsFactors = FALSE)
+  bed <- rbind(bed, data.frame(chr = "chr2", start = 0L, end = 2000000000L))
+  expect_equal(AUGUR:::bed_length(bed), 4e9)
 })
 
 test_that("normalize_chr handles chr prefix consistently", {
@@ -197,10 +231,12 @@ test_that("calculate_metrics writes expected lines and returns comparison", {
                     stringsAsFactors = FALSE)
   tsv <- tempfile(fileext = ".tsv")
   file.create(tsv)
-  cmp <- AUGUR:::calculate_metrics("SNV", ref, sam, bed, 1L, 2L, tsv)
+  cmp <- AUGUR:::calculate_metrics("SNV", ref, sam, bed, "targets.bed",
+                                   raw_ref_n = 1L, raw_sam_n = 2L, out_tsv = tsv)
   out <- readLines(tsv)
   expect_true(any(grepl("Number of variants VCF REF: 1", out, fixed = TRUE)))
   expect_true(any(grepl("Number of variants VCF INPUT: 2", out, fixed = TRUE)))
+  expect_true(any(grepl("filtering on targets.bed VCF REF: 1", out, fixed = TRUE)))
   expect_true(any(grepl("# TYPES:       SNV", out, fixed = TRUE)))
   expect_true(any(grepl("# POSITIVE:    1", out, fixed = TRUE)))
   expect_true(any(grepl("# NOISE:       1", out, fixed = TRUE)))
@@ -226,9 +262,9 @@ test_that("subset_vcf_by_keys keeps only listed variants", {
 })
 
 test_that("cqi_cli prints help and release note", {
-  expect_output(cqi_cli(c("--help")), "AUGUR 1.4.1")
-  expect_output(cqi_cli(c("--release")), "AUGUR 1.4.1")
-  expect_error(cqi_cli(c()), "No run directory specified")
+  expect_output(cqi_cli(c("--help")), "AUGUR 1.7.0")
+  expect_output(cqi_cli(c("--release")), "AUGUR 1.7.0")
+  expect_error(cqi_cli(c()), "No run directory")
 })
 
 test_that("run_cqi errors on missing registry and missing run dir", {
@@ -236,12 +272,12 @@ test_that("run_cqi errors on missing registry and missing run dir", {
   expect_error(run_cqi(tempdir(), json = tempfile(fileext = ".yaml")),
                "No YAML registry found")
   # With a valid (existing) registry arg, the missing run_dir check fires
-  ex_yaml <- system.file("extdata", "config.yaml", package = "AUGUR")
+  ex_yaml <- system.file("config.yaml", package = "AUGUR")
   expect_error(run_cqi(tempfile(), json = ex_yaml), "Run directory not found")
 })
 
 test_that("config.yaml ships with the package", {
-  ex <- system.file("extdata", "config.yaml", package = "AUGUR")
+  ex <- system.file("config.yaml", package = "AUGUR")
   expect_true(nzchar(ex))
   expect_true(file.exists(ex))
   data <- AUGUR:::read_registry(ex)
@@ -358,25 +394,29 @@ test_that("write_graphs produces Venn PDFs, genome plot and summary", {
   dir.create(out_dir)
   made <- AUGUR:::write_graphs(ref_split, sam_split, out_dir, "S1", "TAG1")
 
-  expect_true(file.exists(file.path(out_dir, "venn.SNV.pdf")))
-  expect_true(file.exists(file.path(out_dir, "venn.INDEL.pdf")))
-  expect_true(file.exists(file.path(out_dir, "genome_plot.pdf")))
-  expect_true(file.exists(file.path(out_dir, "compare_summary.txt")))
-  expect_equal(sort(basename(made)),
-               sort(c("venn.SNV.pdf", "venn.INDEL.pdf", "genome_plot.pdf")))
+  # file names carry the caller ("default" when none is given)
+  expect_true(file.exists(file.path(out_dir, "venn.SNV.default.pdf")))
+  expect_true(file.exists(file.path(out_dir, "venn.INDEL.default.pdf")))
+  expect_true(file.exists(file.path(out_dir, "genome_plot.default.pdf")))
+  expect_true(file.exists(file.path(out_dir, "compare_summary.default.txt")))
+  expect_true(all(c("venn.SNV.default.pdf", "venn.INDEL.default.pdf",
+                    "genome_plot.default.pdf") %in% basename(made)))
+  # no ROC curve is ever written, and no VAF plot without a VAF field
+  expect_false(any(grepl("^roc", list.files(out_dir))))
+  expect_false(any(grepl("^vaf", list.files(out_dir))))
 
-  lines <- readLines(file.path(out_dir, "compare_summary.txt"))
+  lines <- readLines(file.path(out_dir, "compare_summary.default.txt"))
   # SNV block: TP=1 FN=0 FP=0 -> P/R/F1 = 100.00
   expect_true(any(grepl("True positives:  1", lines, fixed = TRUE)))
-  expect_true(any(grepl("Precision:       100.00", lines, fixed = TRUE)))
-  expect_true(any(grepl("Recall:          100.00", lines, fixed = TRUE)))
-  expect_true(any(grepl("F1 score:        100.00", lines, fixed = TRUE)))
+  expect_true(any(grepl("Precision (PPV): 100.00", lines, fixed = TRUE)))
+  expect_true(any(grepl("Recall (Sens):   100.00", lines, fixed = TRUE)))
+  expect_true(any(grepl("F1 Score:        100.00", lines, fixed = TRUE)))
   # INDEL block: TP=0 FN=1 FP=1 -> P/R/F1 = 0.00
   expect_true(any(grepl("True positives:  0", lines, fixed = TRUE)))
   expect_true(any(grepl("False negatives: 1", lines, fixed = TRUE)))
   expect_true(any(grepl("False positives: 1", lines, fixed = TRUE)))
-  expect_true(any(grepl("Precision:       0.00", lines, fixed = TRUE)))
-  expect_true(any(grepl("F1 score:        0.00", lines, fixed = TRUE)))
+  expect_true(any(grepl("Precision (PPV): 0.00", lines, fixed = TRUE)))
+  expect_true(any(grepl("F1 Score:        0.00", lines, fixed = TRUE)))
 })
 
 test_that("no vcftoolz symbols remain in the package", {

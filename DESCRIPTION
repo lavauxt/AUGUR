@@ -1,24 +1,24 @@
 Package: AUGUR
 Type: Package
 Title: Assessment of Unmatched Genomic Units vs Reference
-Version: 1.4.1
-Date: 2026-11-14
+Version: 1.7.0
+Date: 2026-11-21
 Authors@R: person("AUGUR", "team", email = "augur@example.org", role = c("aut", "cre"))
-Description: AUGUR validates a sample VCF against a reference callset using
-    pure-R concordance statistics (TP/FN/FP, precision, recall, F1,
-    specificity). The HTML report mirrors the ECHO R package's tabbed layout
-    (https://github.com/lavauxt/ECHO), with interactive Plotly graphics and
-    searchable, sortable DT tables. The QC & metrics and Graphs tabs offer a
-    View menu (All callers or a single caller) with subtabs for a combined
-    SNV + INDEL view whose charts are computed over the pooled variants,
-    per-variant-type views and sample overview; metric tables are in
-    horizontal one-row-per-caller format. The legacy 'default' caller gets
-    no dedicated view (it stays in the All-callers aggregate) and the
-    combine_callers option (augur() argument or YAML defaults:combine_callers:)
-    merges specific callers into one computed view. The report is written
-    as a single self-contained HTML file (all widget scripts inlined).
-    A comprehensive PDF report is also produced via rmarkdown and an
-    available LaTeX engine.
+Description: AUGUR compares one or several sample VCFs to ONE comparator
+    (truth / reference) VCF, with or without a YAML config and with an
+    optional BED. It computes pure-R concordance statistics (TP/FN/FP,
+    precision, recall, F1, specificity, FDR/FNR, MCC, balanced accuracy,
+    Jaccard, AUPRC, Ti/Tv, genotype concordance and an optional VAF
+    comparison, run only when a VAF is present in both VCFs). There is no
+    ROC curve: it is not meaningful when one VCF is compared to one
+    reference. The HTML report is a Quarto document (single self-contained
+    file, native tabsets, interactive Plotly graphics and searchable DT
+    tables) with an All-callers view, one view per caller or combined
+    group of callers (combine_callers), and a pooled SNV + INDEL view whose
+    charts are computed over the pooled variants. A comprehensive PDF
+    report is also produced via rmarkdown and an available LaTeX engine.
+SystemRequirements: Quarto CLI (>= 1.3) for the HTML report; bcftools
+    (optional, INDEL normalisation); a LaTeX engine (optional, PDF report).
 License: MIT + file LICENSE
 Encoding: UTF-8
 Depends:
@@ -28,12 +28,17 @@ Imports:
     yaml,
     data.table,
     htmltools,
-    base64enc,
     rmarkdown,
     knitr,
     plotly,
     DT,
-    magrittr
+    magrittr,
+    stats,
+    graphics,
+    grDevices,
+    utils
 Suggests:
-    Rsamtools
+    Rsamtools,
+    quarto,
+    testthat (>= 3.2.0)
 RoxygenNote: 7.3.1

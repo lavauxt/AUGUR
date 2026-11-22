@@ -1,3 +1,6 @@
+# Schema template. The ready-to-run default config is inst/config.yaml.
+# A YAML is OPTIONAL: augur(vcfs = c(...), reference = "truth.vcf.gz")
+# compares a list of VCFs to one comparator with no config at all.
 ## =============================================================================
 ## AUGUR reference registry and run configuration (template)
 ## =============================================================================
@@ -26,6 +29,14 @@
 ##     run_dir          optional — one sub-folder per sample (INPUT)
 ##     genes            optional — BED file (or comma-separated list)
 ##     results_dir      optional — all outputs land here (HTML/PDF/TSV/graphs)
+##     compare_vaf      optional -- true (default) / false: OPTIONAL VAF comparison,
+##                      only run when a VAF field is in BOTH the sample and
+##                      the reference VCF
+##     vaf_field        optional -- auto (default), a field name, or
+##                      {sample: <name>, reference: <name>}
+##     pr_curve         optional -- true shows the precision-recall chart (default false)
+##     max_variant_rows optional -- rows per missing/found variant table in the HTML
+##                      report (default 5000, 0 = no cap; TSV files are complete)
 ##     combine_callers  optional — merge specific callers into ONE computed
 ##                      view (see "Combining callers" below)
 ##   genomes:         map of GRC build -> {label, fasta}
@@ -58,10 +69,21 @@ defaults:
   genome_build: GRC37
   genome_fasta: data/REF/hg19.fa
   bcftools_path: bcftools
-  release: AUGUR 1.4.1
+  release: AUGUR 1.7.0
   run_dir: data
   genes: data/genes.bed
   results_dir: results
+  # Optional VAF comparison between the sample and the reference VCF. It only
+  # runs when a VAF-like field exists in BOTH VCFs (otherwise it is silently
+  # skipped); the field used on each side is reported next to the numbers.
+  #   compare_vaf: false              -> switch it off entirely
+  #   vaf_field: auto                 -> FORMAT:VAF, FORMAT:AF, FORMAT:FREQ,
+  #                                      INFO:VAF, FORMAT:AD (alt/total), INFO:AF
+  #   vaf_field: AF                   -> one name for both VCFs (FORMAT then INFO)
+  #   vaf_field: INFO:AF              -> explicit location (FORMAT: / INFO: prefix)
+  #   vaf_field: {sample: AF, reference: VAF}   -> different names per VCF
+  compare_vaf: true
+  vaf_field: auto
   # combine_callers: merge specific callers into ONE computed view —
   # each group's variant sets are pooled per variant type (union semantics)
   # and every metric / chart / table is recomputed over the pooled variants:

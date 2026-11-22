@@ -222,112 +222,22 @@ draw_caller_comparison <- function(per_caller_metrics, out_file = NULL,
   out_file %||% invisible(TRUE)
 }
 
-#' Draw a ROC curve from sample VCF QUAL scores
-#'
-#' For each QUAL threshold t (descending), treats sample variants with
-#' QUAL >= t as "called". TPR = cum_TP / ref_total, FPR = cum_FP /
-#' (total_sites - ref_total) where total_sites is the BED length (bp) and
-#' the negative class is approximated as positions where the reference has
-#' no variant. Points are connected left-to-right; the diagonal reference
-#' line is drawn for context.
-#'
-#' @param sam_vcf vcfR object for the sample (must have a QUAL column).
-#' @param ref_keys Character vector of CHROM:POS:REF:ALT keys from the
-#'   reference VCF (already restricted to the target intervals and type).
-#' @param total_sites Total bp in the target intervals (BED length). Used as
-#'   the negative-class proxy.
-#' @param out_file PDF path.
-#' @param title Optional plot title.
-#' @noRd
-draw_roc_curve <- function(sam_vcf, ref_keys, total_sites, out_file = NULL,
-                            title = NULL) {
-  if (!requireNamespace("grDevices", quietly = TRUE)) return(NULL)
-  if (is.null(sam_vcf) || nrow(sam_vcf@fix) == 0L) return(NULL)
-
-  qual <- suppressWarnings(as.numeric(sam_vcf@fix[, "QUAL"]))
-  keys <- variant_keys(sam_vcf)
-  ok <- !is.na(qual) & nzchar(keys)
-  qual <- qual[ok]; keys <- keys[ok]
-  if (length(qual) == 0L) return(NULL)
-
-  is_tp <- keys %in% ref_keys
-  ord <- order(qual, decreasing = TRUE)
-  qual <- qual[ord]; is_tp <- is_tp[ord]
-
-  cum_tp <- cumsum(is_tp)
-  cum_fp <- cumsum(!is_tp)
-  ref_total <- length(unique(ref_keys))
-  neg_total <- max(0L, as.integer(total_sites) - ref_total)
-
-  tpr <- if (ref_total > 0L) cum_tp / ref_total else rep(0, length(cum_tp))
-  fpr <- if (neg_total > 0L) cum_fp / neg_total else rep(0, length(cum_fp))
-
-  # Prepend (0,0) — the "call nothing" point.
-  tpr <- c(0, tpr); fpr <- c(0, fpr)
-  auc <- if (length(fpr) >= 2L) sum((fpr[-1L] - fpr[-length(fpr)]) *
-                                     (tpr[-1L] + tpr[-length(tpr)]) / 2)
-         else NA_real_
-
-  if (!is.null(out_file)) {
-    dir.create(dirname(out_file), showWarnings = FALSE, recursive = TRUE)
-    grDevices::pdf(out_file, width = 5.6, height = 5.2, onefile = TRUE)
-    on.exit(grDevices::dev.off(), add = TRUE)
-  }
-  old_par <- graphics::par(mar = c(4.1, 4.4, 3.4, 1.4) + 0.1)
-  on.exit(graphics::par(old_par), add = TRUE)
-
-  graphics::plot(fpr, tpr, type = "n", xlim = c(0, 1), ylim = c(0, 1),
-                 axes = FALSE, ann = FALSE, asp = 1)
-  graphics::rect(0, 0, 1, 1, col = grDevices::adjustcolor("grey92", 0.6),
-                 border = NA)
-  graphics::abline(0, 1, col = grDevices::adjustcolor("grey50", 0.6), lty = 2)
-  graphics::lines(fpr, tpr, col = "#2166ac", lwd = 2)
-  graphics::points(fpr, tpr, pch = 16, cex = 0.7,
-                   col = grDevices::adjustcolor("#2166ac", 0.85))
-  graphics::axis(1, cex.axis = 0.85); graphics::axis(2, las = 1, cex.axis = 0.85)
-  graphics::box()
-  graphics::mtext("False positive rate (FPR)", side = 1, line = 2.5, cex = 0.9)
-  graphics::mtext("True positive rate (TPR = recall)", side = 2, line = 3, cex = 0.9)
-  graphics::title(main = title %||% "ROC curve", cex.main = 1.05, line = 2.0)
-  graphics::mtext(sprintf("AUC = %.3f   n=%d variants   ref=%d",
-                          ifelse(is.na(auc), 0, auc), length(qual), ref_total),
-                 side = 3, line = 0.3, cex = 0.8,
-                 col = grDevices::adjustcolor("black", 0.6))
-  out_file %||% invisible(TRUE)
-}
-
 #' Draw a precision-recall curve from sample VCF QUAL scores
 #'
-#' Same threshold sweep as [draw_roc_curve]; precision = cum_TP / (cum_TP +
-#' cum_FP), recall = cum_TP / ref_total.
+#' Threshold sweep from [pr_sweep()]: precision = cum_TP / (cum_TP + cum_FP),
+#' recall = cum_TP / reference total. The AUPRC (average precision) is shown
+#' in the subtitle. There is deliberately no ROC curve: comparing one VCF to
+#' one reference has no well-defined negative class.
 #' @noRd
-draw_pr_curve <- function(sam_vcf, ref_keys, total_sites, out_file = NULL,
-                           title = NULL) {
+draw_pr_curve <- function(sam_vcf, ref_keys, out_file = NULL, title = NULL) {
   if (!requireNamespace("grDevices", quietly = TRUE)) return(NULL)
-  if (is.null(sam_vcf) || nrow(sam_vcf@fix) == 0L) return(NULL)
+  pr <- pr_sweep(sam_vcf, ref_keys)
+  if (is.null(pr)) return(NULL)
 
-  qual <- suppressWarnings(as.numeric(sam_vcf@fix[, "QUAL"]))
-  keys <- variant_keys(sam_vcf)
-  ok <- !is.na(qual) & nzchar(keys)
-  qual <- qual[ok]; keys <- keys[ok]
-  if (length(qual) == 0L) return(NULL)
-
-  is_tp <- keys %in% ref_keys
-  ord <- order(qual, decreasing = TRUE)
-  qual <- qual[ord]; is_tp <- is_tp[ord]
-
-  cum_tp <- cumsum(is_tp)
-  cum_fp <- cumsum(!is_tp)
-  ref_total <- length(unique(ref_keys))
-
-  recall <- if (ref_total > 0L) cum_tp / ref_total else rep(0, length(cum_tp))
-  denom  <- cum_tp + cum_fp
-  precision <- ifelse(denom > 0L, cum_tp / denom, 0)
-
-  # Prepend the "call nothing" point — precision is undefined there, so use
-  # the next value (or 1 if there are no variants).
-  start_prec <- if (length(precision)) precision[1L] else 1
-  recall <- c(0, recall); precision <- c(start_prec, precision)
+  # Prepend the "call nothing" point (precision undefined there: reuse the
+  # first value).
+  recall <- c(0, pr$recall)
+  precision <- c(pr$precision[1L], pr$precision)
 
   if (!is.null(out_file)) {
     dir.create(dirname(out_file), showWarnings = FALSE, recursive = TRUE)
@@ -341,7 +251,7 @@ draw_pr_curve <- function(sam_vcf, ref_keys, total_sites, out_file = NULL,
                  axes = FALSE, ann = FALSE, asp = 1)
   graphics::rect(0, 0, 1, 1, col = grDevices::adjustcolor("grey92", 0.6),
                  border = NA)
-  graphics::lines(recall, precision, col = "#b2182b", lwd = 2)
+  graphics::lines(recall, precision, type = "S", col = "#b2182b", lwd = 2)
   graphics::points(recall, precision, pch = 16, cex = 0.7,
                    col = grDevices::adjustcolor("#b2182b", 0.85))
   graphics::axis(1, cex.axis = 0.85); graphics::axis(2, las = 1, cex.axis = 0.85)
@@ -350,9 +260,52 @@ draw_pr_curve <- function(sam_vcf, ref_keys, total_sites, out_file = NULL,
   graphics::mtext("Precision (PPV)", side = 2, line = 3, cex = 0.9)
   graphics::title(main = title %||% "Precision-Recall curve",
                   cex.main = 1.05, line = 2.0)
-  graphics::mtext(sprintf("n=%d variants   ref=%d", length(qual), ref_total),
-                 side = 3, line = 0.3, cex = 0.8,
-                 col = grDevices::adjustcolor("black", 0.6))
+  graphics::mtext(
+    sprintf("AUPRC = %s   n=%d scored variants   ref=%d",
+            if (isTRUE(pr$complete)) fmt_num(pr$auprc, 3L)
+            else paste0(fmt_num(pr$auprc, 3L), " (partial: some QUAL missing)"),
+            pr$n_scored, pr$ref_total),
+    side = 3, line = 0.3, cex = 0.8,
+    col = grDevices::adjustcolor("black", 0.6))
+  out_file %||% invisible(TRUE)
+}
+
+#' Draw the reference-vs-sample VAF scatter (shared variants only)
+#'
+#' `vaf` is the `st$vaf` list from [vaf_stats()]. Returns NULL (nothing
+#' drawn) when the VAF comparison is unavailable.
+#' @noRd
+draw_vaf_scatter <- function(vaf, out_file = NULL, title = NULL) {
+  if (!requireNamespace("grDevices", quietly = TRUE)) return(NULL)
+  if (is.null(vaf) || !isTRUE(vaf$available)) return(NULL)
+
+  if (!is.null(out_file)) {
+    dir.create(dirname(out_file), showWarnings = FALSE, recursive = TRUE)
+    grDevices::pdf(out_file, width = 5.6, height = 5.2, onefile = TRUE)
+    on.exit(grDevices::dev.off(), add = TRUE)
+  }
+  old_par <- graphics::par(mar = c(4.1, 4.4, 3.4, 1.4) + 0.1)
+  on.exit(graphics::par(old_par), add = TRUE)
+
+  graphics::plot(vaf$x, vaf$y, type = "n", xlim = c(0, 1), ylim = c(0, 1),
+                 axes = FALSE, ann = FALSE, asp = 1)
+  graphics::rect(0, 0, 1, 1, col = grDevices::adjustcolor("grey92", 0.6),
+                 border = NA)
+  graphics::abline(0, 1, col = grDevices::adjustcolor("grey50", 0.7), lty = 2)
+  graphics::points(vaf$x, vaf$y, pch = 16, cex = 0.7,
+                   col = grDevices::adjustcolor("#2166ac", 0.6))
+  graphics::axis(1, cex.axis = 0.85); graphics::axis(2, las = 1, cex.axis = 0.85)
+  graphics::box()
+  graphics::mtext(sprintf("Reference VAF (%s)", vaf$ref_source),
+                  side = 1, line = 2.5, cex = 0.9)
+  graphics::mtext(sprintf("Sample VAF (%s)", vaf$sam_source),
+                  side = 2, line = 3, cex = 0.9)
+  graphics::title(main = title %||% "VAF concordance", cex.main = 1.05, line = 2.0)
+  graphics::mtext(
+    sprintf("n=%d   r=%s   CCC=%s   MAE=%s", vaf$n,
+            fmt_num(vaf$pearson, 3L), fmt_num(vaf$ccc, 3L), fmt_num(vaf$mae, 3L)),
+    side = 3, line = 0.3, cex = 0.8,
+    col = grDevices::adjustcolor("black", 0.6))
   out_file %||% invisible(TRUE)
 }
 
@@ -376,7 +329,7 @@ draw_histogram <- function(ref_values, sam_values, out_file = NULL,
     rng <- c(rng[1L] - 0.5, rng[2L] + 0.5)
   }
   all_breaks <- seq(rng[1L], rng[2L] + 0.001,
-                    length.out = max(8L, ceiling(rng[2L] - rng[1L]) + 1L))
+                    length.out = min(100L, max(8L, ceiling(rng[2L] - rng[1L]) + 1L)))
 
   h_ref <- graphics::hist(ref_values, breaks = all_breaks, plot = FALSE)
   h_sam <- graphics::hist(sam_values, breaks = all_breaks, plot = FALSE)
@@ -495,7 +448,8 @@ extract_format_field <- function(vcf, field) {
 #' @noRd
 write_graphs <- function(ref_split, sam_split, out_dir, sample, tag,
                          caller = "default", total_sites = NA_integer_,
-                         ref_vcf_full = NULL, sam_vcf_full = NULL) {
+                         ref_vcf_full = NULL, sam_vcf_full = NULL,
+                         vaf_by_type = NULL, pr_curve = FALSE) {
   dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
   made <- character()
 
@@ -530,27 +484,30 @@ write_graphs <- function(ref_split, sam_split, out_dir, sample, tag,
   )
   if (!is.null(ok)) made <- c(made, ok)
 
-  # ---- ROC and PR curves per variant type --------------------------------
-  # Use the post-filter, post-norm sample VCF for the QUAL sweep. The
-  # negative class proxy is total_sites - ref_total (BED length minus the
-  # number of reference variants).
+  # ---- optional PR curve + optional VAF scatter per variant type ---------
+  # The PR curve is OFF by default (`pr_curve = TRUE` to draw it); it uses the
+  # post-filter, post-norm sample VCF for the QUAL sweep. There is no ROC
+  # curve: a one-VCF-vs-one-reference comparison has no well-defined negative
+  # class (see pr_sweep() in extra_metrics.R).
   for (vtype in c("SNV", "INDEL")) {
     ref_keys <- variant_keys(ref_split[[vtype]])
     sam_t    <- sam_split[[vtype]]
     ref_t    <- ref_split[[vtype]]
-    ref_total <- length(ref_keys)
 
-    roc_file <- file.path(out_dir, paste0("roc.", vtype, ".", caller, ".pdf"))
-    ok <- draw_roc_curve(
-      sam_t, ref_keys, total_sites = total_sites, out_file = roc_file,
-      title = sprintf("%s / %s -- %s ROC", sample, caller, vtype)
-    )
-    if (!is.null(ok)) made <- c(made, ok)
+    if (isTRUE(pr_curve)) {
+      pr_file <- file.path(out_dir, paste0("pr.", vtype, ".", caller, ".pdf"))
+      ok <- draw_pr_curve(
+        sam_t, ref_keys, out_file = pr_file,
+        title = sprintf("%s / %s -- %s Precision-Recall", sample, caller, vtype)
+      )
+      if (!is.null(ok)) made <- c(made, ok)
+    }
 
-    pr_file <- file.path(out_dir, paste0("pr.", vtype, ".", caller, ".pdf"))
-    ok <- draw_pr_curve(
-      sam_t, ref_keys, total_sites = total_sites, out_file = pr_file,
-      title = sprintf("%s / %s -- %s Precision-Recall", sample, caller, vtype)
+    # Optional: only drawn when a VAF field exists in BOTH VCFs.
+    vaf_file <- file.path(out_dir, paste0("vaf.", vtype, ".", caller, ".pdf"))
+    ok <- draw_vaf_scatter(
+      vaf_by_type[[vtype]], out_file = vaf_file,
+      title = sprintf("%s / %s -- %s VAF concordance", sample, caller, vtype)
     )
     if (!is.null(ok)) made <- c(made, ok)
 
@@ -593,7 +550,8 @@ write_graphs <- function(ref_split, sam_split, out_dir, sample, tag,
     if (!is.null(ok)) made <- c(made, ok)
   }
 
-  write_compare_summary(ref_split, sam_split, out_dir, caller)
+  write_compare_summary(ref_split, sam_split, out_dir, caller,
+                        total_sites = total_sites)
   made
 }
 
@@ -617,12 +575,14 @@ rbind_vcf <- function(vcfs) {
 
 #' Write summary table (now per-caller)
 #' @noRd
-write_compare_summary <- function(ref_split, sam_split, out_dir, caller = "default") {
+write_compare_summary <- function(ref_split, sam_split, out_dir, caller = "default",
+                                  total_sites = NA_integer_) {
   out_file <- file.path(out_dir, paste0("compare_summary.", caller, ".txt"))
   lines <- character()
   for (vtype in c("SNV", "INDEL")) {
     st <- concordance_stats(compare_variant_sets(ref_split[[vtype]],
-                                                 sam_split[[vtype]]))
+                                                 sam_split[[vtype]]),
+                            total_sites = total_sites)
     lines <- c(
       lines,
       sprintf("## %s  /  caller=%s", vtype, caller),
@@ -632,6 +592,11 @@ write_compare_summary <- function(ref_split, sam_split, out_dir, caller = "defau
       sprintf("Precision (PPV): %s%%", st$precision),
       sprintf("Recall (Sens):   %s%%", st$recall),
       sprintf("F1 Score:        %s%%", st$f1),
+      sprintf("FDR:             %s%%", st$fdr),
+      sprintf("FNR:             %s%%", st$fnr),
+      sprintf("Jaccard (CSI):   %s%%", st$jaccard),
+      sprintf("Specificity:     %s%%", st$specificity),
+      sprintf("MCC:             %s", st$mcc),
       ""
     )
   }
@@ -715,87 +680,30 @@ plotly_venn2 <- function(counts, labels, title = NULL) {
   p
 }
 
-#' Plotly ROC curve with hover tooltips
-#' @noRd
-plotly_roc_curve <- function(sam_vcf, ref_keys, total_sites, title = NULL) {
-  if (is.null(sam_vcf) || nrow(sam_vcf@fix) == 0L) return(NULL)
-  qual <- suppressWarnings(as.numeric(sam_vcf@fix[, "QUAL"]))
-  keys <- variant_keys(sam_vcf)
-  ok <- !is.na(qual) & nzchar(keys)
-  qual <- qual[ok]; keys <- keys[ok]
-  if (length(qual) == 0L) return(NULL)
-
-  is_tp <- keys %in% ref_keys
-  ord <- order(qual, decreasing = TRUE)
-  qual <- qual[ord]; is_tp <- is_tp[ord]
-  cum_tp <- cumsum(is_tp); cum_fp <- cumsum(!is_tp)
-  ref_total <- length(unique(ref_keys))
-  neg_total <- max(0L, as.integer(total_sites) - ref_total)
-  tpr <- if (ref_total > 0L) cum_tp / ref_total else rep(0, length(cum_tp))
-  fpr <- if (neg_total > 0L) cum_fp / neg_total else rep(0, length(cum_fp))
-  tpr <- c(0, tpr); fpr <- c(0, fpr); qual_at <- c(Inf, qual)
-  auc <- if (length(fpr) >= 2L)
-           sum((fpr[-1L] - fpr[-length(fpr)]) *
-                (tpr[-1L] + tpr[-length(tpr)]) / 2) else NA_real_
-
-  hover <- sprintf("QUAL >= %.1f<br>FPR: %.4f<br>TPR: %.4f", qual_at, fpr, tpr)
-
-  plotly::plot_ly(
-    x = fpr, y = tpr, type = "scatter", mode = "lines+markers",
-    text = hover, hoverinfo = "text",
-    line = list(color = .REF_BLUE, width = 3),
-    marker = list(size = 7, color = .REF_BLUE)
-  ) %>%
-    plotly::add_trace(x = c(0, 1), y = c(0, 1), type = "scatter",
-                       mode = "lines", inherit = FALSE,
-                       line = list(color = "grey", dash = "dash", width = 1),
-                       showlegend = FALSE, hoverinfo = "skip") %>%
-    plotly::layout(
-      title = list(text = title %||% "ROC curve",
-                   font = list(size = 14), x = 0.5, xanchor = "center"),
-      xaxis = list(title = "False positive rate (FPR)",
-                   range = c(0, 1), tickformat = ".2f"),
-      yaxis = list(title = "True positive rate (TPR = recall)",
-                   range = c(0, 1), tickformat = ".2f",
-                   scaleanchor = "x", scaleratio = 1),
-      margin = list(l = 60, r = 20, t = 60, b = 50),
-      annotations = list(
-        list(x = 0.6, y = 0.05, showarrow = FALSE,
-             text = sprintf("AUC = %.3f", ifelse(is.na(auc), 0, auc)),
-             font = list(size = 12))
-      )
-    )
-}
-
 #' Plotly Precision-Recall curve with hover tooltips
+#'
+#' There is deliberately no ROC curve: comparing one VCF to one reference has
+#' no well-defined negative class. The AUPRC (average precision) is annotated.
 #' @noRd
-plotly_pr_curve <- function(sam_vcf, ref_keys, total_sites, title = NULL) {
-  if (is.null(sam_vcf) || nrow(sam_vcf@fix) == 0L) return(NULL)
-  qual <- suppressWarnings(as.numeric(sam_vcf@fix[, "QUAL"]))
-  keys <- variant_keys(sam_vcf)
-  ok <- !is.na(qual) & nzchar(keys)
-  qual <- qual[ok]; keys <- keys[ok]
-  if (length(qual) == 0L) return(NULL)
-
-  is_tp <- keys %in% ref_keys
-  ord <- order(qual, decreasing = TRUE)
-  qual <- qual[ord]; is_tp <- is_tp[ord]
-  cum_tp <- cumsum(is_tp); cum_fp <- cumsum(!is_tp)
-  ref_total <- length(unique(ref_keys))
-  recall <- if (ref_total > 0L) cum_tp / ref_total else rep(0, length(cum_tp))
-  denom <- cum_tp + cum_fp
-  precision <- ifelse(denom > 0L, cum_tp / denom, 0)
-  start_prec <- if (length(precision)) precision[1L] else 1
-  recall <- c(0, recall); precision <- c(start_prec, precision)
-  qual_at <- c(Inf, qual)
+plotly_pr_curve <- function(sam_vcf, ref_keys, title = NULL) {
+  pr <- pr_sweep(sam_vcf, ref_keys)
+  if (is.null(pr)) return(NULL)
+  recall <- c(0, pr$recall)
+  precision <- c(pr$precision[1L], pr$precision)
+  qual_at <- c(Inf, pr$threshold)
   hover <- sprintf("QUAL >= %.1f<br>Recall: %.4f<br>Precision: %.4f",
                     qual_at, recall, precision)
+  auprc_txt <- if (isTRUE(pr$complete)) {
+    sprintf("AUPRC = %s", fmt_num(pr$auprc, 4L))
+  } else {
+    sprintf("AUPRC = %s (partial: some QUAL missing)", fmt_num(pr$auprc, 4L))
+  }
 
   plotly::plot_ly(
     x = recall, y = precision, type = "scatter", mode = "lines+markers",
-    text = hover, hoverinfo = "text",
-    line = list(color = .SAM_RED, width = 3),
-    marker = list(size = 7, color = .SAM_RED)
+    line = list(color = .SAM_RED, width = 3, shape = "vh"),
+    marker = list(size = 7, color = .SAM_RED),
+    text = hover, hoverinfo = "text"
   ) %>%
     plotly::layout(
       title = list(text = title %||% "Precision-Recall",
@@ -803,7 +711,53 @@ plotly_pr_curve <- function(sam_vcf, ref_keys, total_sites, title = NULL) {
       xaxis = list(title = "Recall (TPR)", range = c(0, 1), tickformat = ".2f"),
       yaxis = list(title = "Precision (PPV)", range = c(0, 1),
                    tickformat = ".2f", scaleanchor = "x", scaleratio = 1),
-      margin = list(l = 60, r = 20, t = 60, b = 50)
+      margin = list(l = 60, r = 20, t = 60, b = 50),
+      annotations = list(
+        list(x = 0.02, y = 0.05, xref = "paper", yref = "paper",
+             xanchor = "left", showarrow = FALSE, text = auprc_txt,
+             font = list(size = 12))
+      )
+    )
+}
+
+#' Plotly reference-vs-sample VAF scatter (shared variants only)
+#'
+#' `vaf` is the `st$vaf` list from [vaf_stats()]; returns NULL (no widget)
+#' when the VAF comparison is unavailable, so the report only shows it when
+#' a VAF field exists in both VCFs.
+#' @noRd
+plotly_vaf_scatter <- function(vaf, title = NULL) {
+  if (is.null(vaf) || !isTRUE(vaf$available)) return(NULL)
+  hover <- sprintf("%s<br>Reference: %.4f<br>Sample: %.4f<br>Diff: %+.4f",
+                   vaf$keys, vaf$x, vaf$y, vaf$y - vaf$x)
+  stats_txt <- sprintf("n=%d  r=%s  CCC=%s  MAE=%s", vaf$n,
+                       fmt_num(vaf$pearson, 3L), fmt_num(vaf$ccc, 3L),
+                       fmt_num(vaf$mae, 3L))
+
+  plotly::plot_ly(
+    x = vaf$x, y = vaf$y, type = "scatter", mode = "markers",
+    marker = list(size = 6, color = .REF_BLUE, opacity = 0.6),
+    text = hover, hoverinfo = "text"
+  ) %>%
+    plotly::add_trace(x = c(0, 1), y = c(0, 1), type = "scatter",
+                       mode = "lines", inherit = FALSE,
+                       line = list(color = "grey", dash = "dash", width = 1),
+                       showlegend = FALSE, hoverinfo = "skip") %>%
+    plotly::layout(
+      title = list(text = title %||% "VAF concordance",
+                   font = list(size = 14), x = 0.5, xanchor = "center"),
+      xaxis = list(title = sprintf("Reference VAF (%s)", vaf$ref_source),
+                   range = c(0, 1), tickformat = ".2f"),
+      yaxis = list(title = sprintf("Sample VAF (%s)", vaf$sam_source),
+                   range = c(0, 1), tickformat = ".2f",
+                   scaleanchor = "x", scaleratio = 1),
+      showlegend = FALSE,
+      margin = list(l = 60, r = 20, t = 60, b = 50),
+      annotations = list(
+        list(x = 0.02, y = 0.97, xref = "paper", yref = "paper",
+             xanchor = "left", yanchor = "top", showarrow = FALSE,
+             text = stats_txt, font = list(size = 12))
+      )
     )
 }
 
@@ -1119,17 +1073,19 @@ plotly_dashboard_theme <- function(p) {
 #' Build all Plotly widgets for one caller's graphs
 #'
 #' Returns named Plotly htmlwidgets used by the interactive HTML report.
+#' The precision-recall widgets are only built when `pr_curve = TRUE`.
 #' The PDF report continues to use the static graphics from `write_graphs()`.
 #' @noRd
 build_plotly_graphs <- function(ref_split, sam_split, caller,
                                  total_sites, ref_vcf_full, sam_vcf_full,
-                                 sample, tag) {
+                                 sample, tag, vaf_by_type = NULL,
+                                 pr_curve = FALSE) {
   out <- list()
 
   for (vtype in c("SNV", "INDEL")) {
     ref_keys <- variant_keys(ref_split[[vtype]])
     cmp <- compare_variant_sets(ref_split[[vtype]], sam_split[[vtype]])
-    st <- concordance_stats(cmp, total_sites = as.integer(total_sites))
+    st <- concordance_stats(cmp, total_sites = total_sites)
 
     out[[paste0("venn.", vtype)]] <- plotly_venn2(
       counts = list(ref_only = cmp$missing, shared = cmp$positive,
@@ -1137,13 +1093,16 @@ build_plotly_graphs <- function(ref_split, sam_split, caller,
       labels = c("Reference VCF", "Sample VCF"),
       title = sprintf("%s / %s -- %s Venn", sample, caller, vtype)
     )
-    out[[paste0("roc.", vtype)]] <- plotly_roc_curve(
-      sam_split[[vtype]], ref_keys, total_sites = total_sites,
-      title = sprintf("%s / %s -- %s ROC", sample, caller, vtype)
-    )
-    out[[paste0("pr.", vtype)]] <- plotly_pr_curve(
-      sam_split[[vtype]], ref_keys, total_sites = total_sites,
-      title = sprintf("%s / %s -- %s Precision-Recall", sample, caller, vtype)
+    if (isTRUE(pr_curve)) {
+      out[[paste0("pr.", vtype)]] <- plotly_pr_curve(
+        sam_split[[vtype]], ref_keys,
+        title = sprintf("%s / %s -- %s Precision-Recall", sample, caller, vtype)
+      )
+    }
+    # Optional: NULL (no widget) unless a VAF field exists in BOTH VCFs.
+    out[[paste0("vaf.", vtype)]] <- plotly_vaf_scatter(
+      vaf_by_type[[vtype]],
+      title = sprintf("%s / %s -- %s VAF concordance", sample, caller, vtype)
     )
     qual_ref <- suppressWarnings(as.numeric(ref_split[[vtype]]@fix[, "QUAL"]))
     qual_sam <- suppressWarnings(as.numeric(sam_split[[vtype]]@fix[, "QUAL"]))
@@ -1159,7 +1118,7 @@ build_plotly_graphs <- function(ref_split, sam_split, caller,
   # ---- Combined (SNV + INDEL) widgets -- computed over ALL variants -------
   # The "SNV + INDEL" subtabs show results COMPUTED over the pooled variant
   # set (both variant types together), never a side-by-side of the two
-  # types: the Venn counts, the ROC / PR QUAL sweep, the QUAL histogram and
+  # types: the Venn counts, the PR QUAL sweep, the VAF scatter, the QUAL histogram and
   # the diagnostic dashboard are all recomputed from the pooled variants.
   # Widget names carry the ".SNV+INDEL" suffix, which report.R routes to the
   # combined subtab only (never to the plain SNV / INDEL groups).
@@ -1168,20 +1127,22 @@ build_plotly_graphs <- function(ref_split, sam_split, caller,
   all_ref_keys <- unique(c(variant_keys(ref_split$SNV),
                            variant_keys(ref_split$INDEL)))
   cmp_all <- compare_variant_sets(all_ref_vcf, all_sam_vcf)
-  st_all <- concordance_stats(cmp_all, total_sites = as.integer(total_sites))
+  st_all <- concordance_stats(cmp_all, total_sites = total_sites)
   out[["venn.SNV+INDEL"]] <- plotly_venn2(
     counts = list(ref_only = cmp_all$missing, shared = cmp_all$positive,
                   sam_only = cmp_all$noise),
     labels = c("Reference VCF", "Sample VCF"),
     title = sprintf("%s / %s -- SNV+INDEL Venn", sample, caller)
   )
-  out[["roc.SNV+INDEL"]] <- plotly_roc_curve(
-    all_sam_vcf, all_ref_keys, total_sites = total_sites,
-    title = sprintf("%s / %s -- SNV+INDEL ROC", sample, caller)
-  )
-  out[["pr.SNV+INDEL"]] <- plotly_pr_curve(
-    all_sam_vcf, all_ref_keys, total_sites = total_sites,
-    title = sprintf("%s / %s -- SNV+INDEL Precision-Recall", sample, caller)
+  if (isTRUE(pr_curve)) {
+    out[["pr.SNV+INDEL"]] <- plotly_pr_curve(
+      all_sam_vcf, all_ref_keys,
+      title = sprintf("%s / %s -- SNV+INDEL Precision-Recall", sample, caller)
+    )
+  }
+  out[["vaf.SNV+INDEL"]] <- plotly_vaf_scatter(
+    vaf_by_type[["SNV+INDEL"]],
+    title = sprintf("%s / %s -- SNV+INDEL VAF concordance", sample, caller)
   )
   qual_ref_all <- if (!is.null(all_ref_vcf))
     suppressWarnings(as.numeric(all_ref_vcf@fix[, "QUAL"])) else numeric(0)
