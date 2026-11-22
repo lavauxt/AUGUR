@@ -30,7 +30,7 @@ defaults:
   genome_build: GRC37              # GRC37 = hg19, GRC38 = hg38
   genome_fasta: data/REF/hg19.fa   # bgzipped + .fai + .gzi
   bcftools_path: bcftools
-  release: AUGUR 1.7.0
+  release: AUGUR 1.8.0
   run_dir: data                    # one sub-folder per sample (INPUT)
   genes: data/genes.bed            # target intervals BED
   results_dir: results             # all outputs land here (HTML, PDF, TSV, graphs)

@@ -2,7 +2,7 @@
 # Shared report helpers + comprehensive PDF report
 # ---------------------------------------------------------------------------
 #
-# The HTML report is now a Quarto document built in report_quarto.R. This
+# The HTML report is now a Quarto document built in report.R. This
 # file holds what both reports share (metric tables, cross-caller charts,
 # combine_callers normalisation) and the PDF reports:
 #   * a static PDF report built via rmarkdown + tectonic (or a native R
@@ -12,7 +12,7 @@
 # Metric tables are horizontal (one column per metric); the "SNV + INDEL"
 # view pools both variant types (EXPECTED/FOUND/TP/FN/FP summed, the
 # negative class NOT summed: TN = BED length - pooled EXPECTED) and every
-# rate is recomputed (pool_variant_stats() in extra_metrics.R).
+# rate is recomputed (pool_variant_stats() in metrics.R).
 
 #' Detect the best available LaTeX engine for rmarkdown PDF rendering
 #'
@@ -387,7 +387,7 @@ write_pdf_report <- function(sample, tag, caller_results, run_dir, datefile,
   pdf_path <- sub("\\.Rmd$", ".pdf", rmd_path)
 
   build <- defaults$genome_build %||% "GRC37"
-  release <- defaults$release %||% "AUGUR 1.7.0"
+  release <- defaults$release %||% "AUGUR 1.8.0"
   yaml_path <- defaults$yaml_path %||% ""
   yaml_text <- if (nzchar(yaml_path) && file.exists(yaml_path)) {
     paste(readLines(yaml_path, warn = FALSE), collapse = "\n")
@@ -616,7 +616,7 @@ write_pdf_report_native <- function(sample, tag, caller_results, run_dir,
                         sprintf("%s.analysis.%s.report.pdf", sample, datefile))
 
   build <- defaults$genome_build %||% "GRC37"
-  release <- defaults$release %||% "AUGUR 1.7.0"
+  release <- defaults$release %||% "AUGUR 1.8.0"
   yaml_path <- defaults$yaml_path %||% ""
   yaml_text <- if (nzchar(yaml_path) && file.exists(yaml_path))
                  paste(readLines(yaml_path, warn = FALSE), collapse = "\n")
@@ -722,7 +722,7 @@ write_pdf_report_native <- function(sample, tag, caller_results, run_dir,
       )
 
       # Optional PR curve (defaults: pr_curve = FALSE; there is no ROC curve,
-      # see pr_sweep() in extra_metrics.R)
+      # see pr_sweep() in metrics.R)
       if (isTRUE(defaults$pr_curve) &&
           !is.null(pr_sweep(m$sam_vcf, m$ref_keys))) {
         graphics::plot.new()
@@ -777,3 +777,867 @@ write_pdf_report_native <- function(sample, tag, caller_results, run_dir,
 
   pdf_path
 }
+
+# ===========================================================================
+# HTML report: Quarto document built from a spec tree (was report.R)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Quarto HTML report
+# ---------------------------------------------------------------------------
+#
+# The HTML report is a Quarto document, rendered with the Quarto CLI into ONE
+# self-contained file (`embed-resources`). The Quarto files (report.qmd, the
+# dark-theme CSS and the tab-resize script) are embedded below in this file as
+# strings (`.QMD_TEMPLATE`, `.QMD_HEAD`, `.QMD_TABS`) and written to a scratch
+# folder at render time, so there is nothing to install besides the R code.
+#
+# R builds a small *spec tree* of the report (tabsets, Markdown paragraphs,
+# htmlwidgets / DT tables / htmltools blocks); `bundle_from_spec()` flattens
+# it to Quarto Markdown (`::: {.panel-tabset}` blocks + one R chunk per
+# object) and the list of objects, both saved as `bundle.rds`. The .qmd only
+# reads the bundle and `knit_child()`s the Markdown, so all the report logic
+# stays in testable R functions.
+#
+# Quarto is required for the HTML report only; without it AUGUR logs a
+# warning and still writes the TSV tables and the PDF report.
+
+# ---- spec tree ------------------------------------------------------------
+
+#' Spec node: an object printed by an R chunk (htmlwidget, DT, tag, ...)
+#' @noRd
+n_obj <- function(x) if (is.null(x)) NULL else list(type = "obj", obj = x)
+
+#' Spec node: Markdown text
+#' @noRd
+n_md <- function(text) list(type = "md", text = paste(text, collapse = "\n"))
+
+#' Flatten nodes / lists of nodes / NULLs into a plain list of nodes
+#' @noRd
+as_nodes <- function(x) {
+  if (is.null(x)) return(list())
+  if (is.list(x) && is.character(x[["type"]]) && length(x[["type"]]) == 1L &&
+      x[["type"]] %in% c("obj", "md", "tabset")) {
+    return(list(x))
+  }
+  if (is.list(x)) {
+    out <- unlist(lapply(x, as_nodes), recursive = FALSE)
+    return(if (is.null(out)) list() else out)
+  }
+  list()
+}
+
+#' One tab of a tabset: a title and its (flattened) child nodes
+#' @noRd
+n_tab <- function(title, ...) {
+  list(title = title, children = as_nodes(list(...)))
+}
+
+#' A tabset; tabs without content are dropped; NULL when none is left
+#' @noRd
+n_tabset <- function(...) {
+  tabs <- Filter(function(t) length(t$children) > 0L, list(...))
+  if (length(tabs) == 0L) NULL else list(type = "tabset", tabs = tabs)
+}
+
+# ---- Interpretation guides (kept very short: 3-4 lines at most) -----------
+
+# One line-or-two guide per kind of table (collapsible, closed by default).
+.HELP <- list(
+  metrics = c(
+    "TP = in both VCFs, FN = comparator only, FP = your VCF only. Sensitivity = TP/(TP+FN) (how much of the comparator you found); PPV = TP/(TP+FP) (how many calls are right); F1 combines both.",
+    "Specificity, NPV, MCC and balanced accuracy need a BED (TN is a proxy) and are NA without one. MCC runs from -1 to 1; Jaccard = TP/(TP+FP+FN)."),
+  stats = c(
+    "Confusion matrix and headline rates, defined as above. Low PPV = over-calling; low sensitivity = under-calling."),
+  metrics_all = c(
+    "One row per VCF, same columns as above: higher F1 and MCC are better; compare PPV with sensitivity to spot over- or under-calling."),
+  stats_all = c(
+    "Confusion counts and headline rates per VCF, for a quick ranking. TN-based columns are NA without a BED."),
+  quality = c(
+    "AUPRC: how well QUAL ranks true calls first (1 = perfect; NA if QUAL is missing or constant).",
+    "Ti/Tv of SNVs: about 2.0-2.1 (genome) or 2.8-3.0 (exome) for true calls; FP near 0.5 means random errors. GT concordance: genotypes that agree on shared variants."),
+  vaf = c(
+    "VAF of the variants found in both VCFs. Pearson / Spearman: correlation; Lin's CCC also penalises an offset (1 = identical); MAE / RMSE: typical gap; bias > 0: your VCF reports higher VAF."),
+  compare = c(
+    "SNV + INDEL pooled per VCF, best F1 first. Rank with F1 / MCC, then compare PPV with sensitivity."),
+  missing = c(
+    "Comparator variants absent from your VCF (FN), in VCF layout: filter by chromosome, type or QUAL. INFO is shortened and rows may be capped; the TSV file has everything."),
+  found = c(
+    "All variants in your VCF: TP = also in the comparator, FP = not. Filter Status = FP to review extra calls. INFO is shortened and rows may be capped; the TSV file has everything."),
+  methods_inputs = c(
+    "The comparator and each VCF tested in this run."),
+  methods_settings = c(
+    "Settings actually used (YAML defaults plus augur() arguments). No BED = TN-based metrics are NA.")
+)
+
+# One short paragraph per top-level tab, always visible at the top of the tab.
+.TAB_HELP <- c(
+  overview = "Headline figures of the comparison: VCFs tested, best F1 and the TP / FN / FP bars per VCF. Start here, then open QC & metrics for the details.",
+  qc = "Metrics of each VCF against the comparator. 'All callers' puts them side by side; the other tabs are one VCF (or combined group). SNV + INDEL pools both types, SNV and INDEL split them.",
+  percaller = "Ranks the VCFs on SNV + INDEL pooled: higher F1 / MCC is better, and PPV versus sensitivity tells whether a VCF over-calls or under-calls.",
+  variants = "The variants behind the counts, one tab per VCF: Missing = comparator only (FN); Found = in your VCF (TP confirmed, FP extra). Filter by column; full lists are in the TSV files.",
+  graphs = "Visual summaries per VCF and variant type: overlap (Venn), QUAL / depth / length distributions, genome distribution, and a VAF scatter when available.",
+  methods = "What was compared and with which settings, to reproduce the run.",
+  run = "Run log; warnings (missing BED or FASTA, skipped steps) appear here."
+)
+
+#' Collapsible "How to read this table" block (a few short lines)
+#' @noRd
+help_node <- function(key) {
+  lines <- .HELP[[key]]
+  if (is.null(lines)) return(NULL)
+  n_obj(htmltools::tags$details(
+    class = "howto",
+    htmltools::tags$summary("How to read this table"),
+    htmltools::tags$ul(lapply(lines, htmltools::tags$li))))
+}
+
+#' Short always-visible "how to read this tab" paragraph
+#' @noRd
+tab_help_node <- function(key) {
+  txt <- .TAB_HELP[[key]]
+  if (is.null(txt)) return(NULL)
+  n_obj(htmltools::tags$p(class = "tabhelp", txt))
+}
+
+#' Titled table = title + "how to read" + optional note + DT table
+#'
+#' `tab` is a data.frame (rendered with [dt_table()]) or NULL (nothing).
+#' @noRd
+table_block <- function(title, tab, help = NULL, note = NULL) {
+  if (is.null(tab) || nrow(tab) == 0L) return(NULL)
+  as_nodes(list(
+    n_md(paste0("**", title, "**")),
+    if (!is.null(help)) help_node(help),
+    if (!is.null(note)) n_md(paste0("*", note, "*")),
+    n_obj(dt_table(tab, table_class = "compact stripe hover order-column metrics-wide"))
+  ))
+}
+
+#' Back-compatible alias of table_block() (kept for the optional tables)
+#' @noRd
+dt_nodes <- function(title, tab, note = NULL, help = NULL) {
+  table_block(title, tab, help = help, note = note)
+}
+
+#' Flatten a spec into Quarto Markdown and its objects
+#'
+#' Tabs are Markdown headings inside `::: {.panel-tabset}` fences, nested
+#' tabsets use deeper heading levels. Every object becomes an unlabelled R
+#' chunk `OBJS[[k]]` (auto-printed, so htmlwidget dependencies are collected
+#' when the document is knitted).
+#' @return `list(md = <character>, objs = <list>)`.
+#' @noRd
+bundle_from_spec <- function(nodes, level = 2L) {
+  objs <- list()
+  emit <- function(node, level) {
+    switch(node$type,
+      md = c("", node$text, ""),
+      obj = {
+        objs[[length(objs) + 1L]] <<- node$obj
+        c("", "```{r}", sprintf("OBJS[[%d]]", length(objs)), "```", "")
+      },
+      tabset = c(
+        "", "::: {.panel-tabset}",
+        unlist(lapply(node$tabs, function(t) {
+          c("", paste0(strrep("#", level), " ", t$title), "",
+            unlist(lapply(t$children, emit, level = level + 1L)))
+        })),
+        ":::", ""),
+      character())
+  }
+  md <- unlist(lapply(as_nodes(nodes), emit, level = level))
+  list(md = md, objs = objs)
+}
+
+# ---- Quarto CLI -----------------------------------------------------------
+
+#' Locate the Quarto CLI (QUARTO_PATH, PATH, or the quarto R package)
+#' @return Path of the executable, or NULL.
+#' @noRd
+find_quarto <- function() {
+  p <- Sys.getenv("QUARTO_PATH", "")
+  if (nzchar(p) && file.exists(p)) return(p)
+  p <- unname(Sys.which("quarto"))
+  if (nzchar(p)) return(p)
+  if (requireNamespace("quarto", quietly = TRUE)) {
+    p <- tryCatch(quarto::quarto_path(), error = function(e) NULL)
+    if (!is.null(p) && length(p) == 1L && nzchar(p)) return(p)
+  }
+  NULL
+}
+
+#' Write the embedded Quarto template files into `dir`
+#' @return The three paths written.
+#' @noRd
+write_quarto_template <- function(dir) {
+  files <- c(report.qmd = .QMD_TEMPLATE, head.html = .QMD_HEAD, tabs.html = .QMD_TABS)
+  for (nm in names(files)) writeLines(files[[nm]], file.path(dir, nm), useBytes = TRUE)
+  file.path(dir, names(files))
+}
+
+#' Render the Quarto report
+#'
+#' Writes the embedded template to a scratch folder next to the output,
+#' saves the bundle, runs `quarto render` and moves the single self-contained
+#' HTML to `out_html`.
+#' @return `out_html` on success, NULL otherwise (a warning is logged).
+#' @noRd
+render_quarto_report <- function(bundle, out_html, quarto_bin = find_quarto(),
+                                 log_file = NULL) {
+  if (is.null(quarto_bin)) {
+    cqi_log("HTML report skipped: the Quarto CLI was not found. Install ",
+            "Quarto (https://quarto.org) or set QUARTO_PATH; the TSV tables ",
+            "and the PDF report are still produced.",
+            level = "WARN", log_file = log_file)
+    return(NULL)
+  }
+  work <- file.path(dirname(out_html),
+                    paste0(".augur_quarto_", format(Sys.time(), "%H%M%S"),
+                           "_", Sys.getpid()))
+  dir.create(work, recursive = TRUE, showWarnings = FALSE)
+  write_quarto_template(work)
+  saveRDS(bundle, file.path(work, "bundle.rds"))
+
+  qmd <- normalizePath(file.path(work, "report.qmd"), winslash = "/")
+  old_r <- Sys.getenv("QUARTO_R", unset = NA)
+  Sys.setenv(QUARTO_R = normalizePath(R.home("bin"), winslash = "/"))
+  on.exit(if (is.na(old_r)) Sys.unsetenv("QUARTO_R") else
+            Sys.setenv(QUARTO_R = old_r), add = TRUE)
+
+  out <- suppressWarnings(system2(
+    quarto_bin, c("render", shQuote(qmd), "--to", "html"),
+    stdout = TRUE, stderr = TRUE))
+  status <- attr(out, "status") %||% 0L
+  built <- file.path(work, "report.html")
+
+  if (status != 0L || !file.exists(built)) {
+    cqi_log("Quarto render failed (exit ", status, "); scratch folder kept ",
+            "for debugging: ", work, level = "WARN", log_file = log_file)
+    cqi_log(paste(utils::tail(out, 15L), collapse = "\n"),
+            level = "WARN", log_file = log_file)
+    return(NULL)
+  }
+  dir.create(dirname(out_html), recursive = TRUE, showWarnings = FALSE)
+  file.copy(built, out_html, overwrite = TRUE)
+  unlink(work, recursive = TRUE)
+  out_html
+}
+
+# ---- report content --------------------------------------------------------
+
+#' Key-figure tiles of the Overview tab
+#' @noRd
+kpi_tiles <- function(items) {
+  htmltools::tags$div(class = "kpi-grid", lapply(items, function(it) {
+    htmltools::tags$div(class = "kpi",
+      htmltools::tags$div(class = "kpi-label", it[[1L]]),
+      htmltools::tags$div(class = "kpi-value", it[[2L]]))
+  }))
+}
+
+#' A responsive grid of widgets
+#' @noRd
+widget_grid <- function(widgets) {
+  htmltools::tags$div(class = "graphs-grid", lapply(widgets, function(w) {
+    htmltools::tags$div(class = "graph-card", plotly::as_widget(w))
+  }))
+}
+
+#' Build the HTML report (Quarto) and the PDF report
+#'
+#' Produces `<results_dir>/<sample>.<tag>.<datefile>.report.html` (one
+#' self-contained Quarto HTML file) and the PDF report under
+#' `<results_dir>/<sample>/AUGUR/<tag>/`.
+#' @noRd
+write_report <- function(sample, tag, caller_results, run_dir, datefile,
+                         defaults, parent_log = NULL,
+                         results_dir = "results", combine_callers = NULL) {
+  out_dir <- file.path(results_dir, sample, "AUGUR", tag)
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+  build <- defaults$genome_build %||% "GRC37"
+  release <- defaults$release %||% "AUGUR 1.8.0"
+  yaml_path <- defaults$yaml_path %||% ""
+
+  per_caller_metrics <- lapply(caller_results, `[[`, "metrics")
+  cmp_table <- caller_comparison_table(per_caller_metrics)
+
+  # ---- Combined-caller groups (the combine_callers option) ---------------
+  # Each group pools its members' variant sets per variant type (union
+  # semantics, shared variants count once); every metric is recomputed and
+  # every graph rebuilt, so the group behaves exactly like one caller.
+  all_caller_names <- vapply(caller_results,
+                             function(res) res$caller, character(1L))
+  combine_groups <- normalise_combine_groups(
+    combine_callers %||% defaults$combine_callers, all_caller_names)
+
+  # BED length recovered from the per-type metrics (TN + EXPECTED is the
+  # same for every caller and variant type); NA when unknown/inconsistent.
+  total_sites_vec <- unique(unlist(lapply(per_caller_metrics, function(m) {
+    vapply(m, function(e) as.numeric(e$stats$tn) + as.numeric(e$cmp$expected),
+           numeric(1L))
+  })))
+  total_sites <- if (length(total_sites_vec) == 1L) total_sites_vec else NA_real_
+
+  merge_caller_group <- function(group) {
+    members <- caller_results[all_caller_names %in% group$callers]
+    metrics <- list()
+    ref_full_parts <- list(); sam_full_parts <- list()
+    for (vtype in c("SNV", "INDEL")) {
+      ref_v <- dedup_vcf_by_keys(rbind_vcf(lapply(members, function(r)
+        r$metrics[[vtype]]$ref_vcf)))
+      sam_v <- dedup_vcf_by_keys(rbind_vcf(lapply(members, function(r)
+        r$metrics[[vtype]]$sam_vcf)))
+      # rbind_vcf() returns NULL when every member is empty for this type.
+      if (is.null(ref_v)) ref_v <- empty_vcf(members[[1L]]$metrics[[vtype]]$ref_vcf)
+      if (is.null(sam_v)) sam_v <- empty_vcf(members[[1L]]$metrics[[vtype]]$sam_vcf)
+      cmp_v <- compare_variant_sets(ref_v, sam_v)
+      metrics[[vtype]] <- list(
+        caller = group$name, cmp = cmp_v,
+        stats = concordance_stats_full(
+          cmp_v, total_sites = total_sites, ref_vcf = ref_v, sam_vcf = sam_v,
+          vaf_opts = vaf_opts_from_defaults(defaults)),
+        ref_vcf = ref_v, sam_vcf = sam_v
+      )
+      ref_full_parts[[length(ref_full_parts) + 1L]] <- ref_v
+      sam_full_parts[[length(sam_full_parts) + 1L]] <- sam_v
+    }
+    pooled <- tryCatch(pool_variant_stats(metrics), error = function(e) NULL)
+    pgs <- build_plotly_graphs(
+      ref_split = list(SNV = metrics$SNV$ref_vcf, INDEL = metrics$INDEL$ref_vcf),
+      sam_split = list(SNV = metrics$SNV$sam_vcf, INDEL = metrics$INDEL$sam_vcf),
+      caller = group$name, total_sites = total_sites,
+      ref_vcf_full = rbind_vcf(ref_full_parts),
+      sam_vcf_full = rbind_vcf(sam_full_parts),
+      sample = sample, tag = tag,
+      vaf_by_type = list(SNV = metrics$SNV$stats$vaf,
+                         INDEL = metrics$INDEL$stats$vaf,
+                         `SNV+INDEL` = pooled$stats$vaf),
+      pr_curve = defaults$pr_curve
+    )
+    list(caller = group$name, sample = sample, tag = tag,
+         metrics = metrics, plotly_graphs = pgs)
+  }
+  combined_group_results <- Filter(Negate(is.null), lapply(combine_groups, function(g)
+    tryCatch(merge_caller_group(g), error = function(e) {
+      cqi_log("Combined view '", g$name, "' skipped: ", conditionMessage(e),
+              level = "WARN", log_file = parent_log)
+      NULL
+    })))
+
+  # "All callers" always aggregates EVERY caller. A caller gets its own view
+  # unless it is the legacy "default" fallback caller or already represented
+  # by a combined group; merged groups always get one.
+  grouped_callers <- unlist(lapply(combine_groups, `[[`, "callers"))
+  view_results <- c(
+    combined_group_results,
+    caller_results[!all_caller_names %in% c("default", grouped_callers)]
+  )
+
+  # ---- "SNV + INDEL" pooled metrics per caller ----------------------------
+  all_variants_label <- "SNV + INDEL"
+  with_combined_variants <- function(res) {
+    comb <- pool_variant_stats(res$metrics)
+    if (is.null(comb)) return(res)
+    res$metrics <- c(stats::setNames(list(comb), all_variants_label), res$metrics)
+    res
+  }
+  caller_results_views <- lapply(caller_results, with_combined_variants)
+  view_results_views   <- lapply(view_results,   with_combined_variants)
+  plotly_key <- function(vtype)
+    if (identical(vtype, all_variants_label)) "SNV+INDEL" else vtype
+  vtypes_of <- function(res) {
+    v <- names(res$metrics)
+    c(intersect(all_variants_label, v), setdiff(v, all_variants_label))
+  }
+  themed <- function(w) if (is.null(w)) NULL else plotly::as_widget(w)
+  # Cross-caller charts get the dark dashboard theme; a failure only drops
+  # the chart (the tables remain).
+  safe_chart <- function(expr) tryCatch(
+    plotly::as_widget(plotly_dashboard_theme(expr)), error = function(e) NULL)
+
+  # ======================= Overview ========================================
+  n_callers <- length(caller_results)
+  n_variants_ref <- length(unique(unlist(lapply(per_caller_metrics, function(m) {
+    unique(c(m$SNV$ref_keys, m$INDEL$ref_keys))
+  }))))
+  n_variants_sam <- length(unique(unlist(lapply(per_caller_metrics, function(m) {
+    unique(c(m$SNV$sam_keys, m$INDEL$sam_keys))
+  }))))
+  best <- if (nrow(cmp_table) > 0L) cmp_table[1L, ] else NULL
+  tiles <- list(
+    list("Reference build", build),
+    list("VCFs tested", n_callers),
+    list("Comparator variants", format(n_variants_ref, big.mark = ",")),
+    list("Sample variants (union)", format(n_variants_sam, big.mark = ",")))
+  if (!is.null(best)) {
+    tiles <- c(tiles, list(
+      list("Best F1", paste0(best$F1, "%  (", best$Caller, ")")),
+      list("Its PPV / Sensitivity", paste0(best$PPV, "% / ", best$Sensitivity, "%")),
+      list("Its MCC", best$MCC)))
+  }
+  overview_nodes <- as_nodes(list(
+    n_obj(kpi_tiles(tiles)),
+    if (nrow(cmp_table) > 0L) n_obj(safe_chart(plotly_caller_tp_fn_fp(
+      per_caller_metrics,
+      title = sprintf("%s / %s -- cross-caller TP / FN / FP", sample, tag))))
+  ))
+
+  # ======================= QC & metrics ====================================
+  qc_view_tabs <- list()
+  qc_view_tabs[[1L]] <- n_tab("All callers", n_tabset_from(
+    lapply(unique(unlist(lapply(caller_results_views, vtypes_of))), function(vtype) {
+      n_tab(vtype,
+        n_obj(safe_chart(plotly_caller_metrics_chart_by_type(
+          caller_results_views, vtype,
+          title = sprintf("%s / %s -- all callers %s PPV / NPV / Sens / Spec / F1",
+                          sample, tag, vtype)))),
+        n_obj(safe_chart(plotly_caller_tp_fn_fp_by_type(
+          caller_results_views, vtype,
+          title = sprintf("%s / %s -- all callers %s TP / FN / FP",
+                          sample, tag, vtype)))),
+        table_block("Counts and derived metrics -- one row per caller",
+                    all_callers_metrics_table(caller_results_views, vtype),
+                    help = "metrics_all"),
+        table_block("Concordance statistics -- one row per caller",
+                    all_callers_stats_table(caller_results_views, vtype),
+                    help = "stats_all"),
+        table_block("Call quality and genotype",
+                    all_callers_quality_table(caller_results_views, vtype),
+                    help = "quality", note = .QUALITY_NOTE),
+        table_block("VAF concordance",
+                    all_callers_vaf_table(caller_results_views, vtype),
+                    help = "vaf", note = .VAF_NOTE))
+    })))
+  for (res in view_results_views) {
+    qc_view_tabs[[length(qc_view_tabs) + 1L]] <- n_tab(res$caller, n_tabset_from(
+      lapply(vtypes_of(res), function(vtype) {
+        m <- res$metrics[[vtype]]; st <- m$stats
+        diag <- res$plotly_graphs[[paste0("diagnostic.", plotly_key(vtype))]]
+        n_tab(vtype,
+          n_obj(themed(diag)),
+          table_block("Counts and derived metrics",
+                      metrics_table_from_stats(m$cmp, st), help = "metrics"),
+          table_block("Concordance statistics",
+                      stats_table_from_stats(st), help = "stats"),
+          table_block("Call quality and genotype",
+                      quality_table_from_stats(st), help = "quality",
+                      note = .QUALITY_NOTE),
+          table_block("VAF concordance",
+                      vaf_table_from_stats(st), help = "vaf", note = .VAF_NOTE))
+      })))
+  }
+  qc_nodes <- n_tabset_from(qc_view_tabs)
+
+  # ======================= Per-caller comparison ===========================
+  compare_nodes <- as_nodes(list(
+    n_obj(safe_chart(plotly_caller_metrics_chart(
+      per_caller_metrics,
+      title = sprintf("%s / %s -- per-caller PPV / NPV / Sens / Spec / F1", sample, tag)))),
+    n_obj(safe_chart(plotly_caller_tp_fn_fp(
+      per_caller_metrics,
+      title = sprintf("%s / %s -- caller TP / FN / FP breakdown", sample, tag)))),
+    table_block("Comparison table (SNV + INDEL pooled per VCF, sorted by F1)",
+                cmp_table[, setdiff(names(cmp_table), "F1_num"), drop = FALSE],
+                help = "compare")))
+
+  # ======================= Variants: missing and found ======================
+  # One tab per caller (and per combined group): the variants missing from
+  # the sample (FN) and every variant found in it (TP + FP), in VCF layout.
+  max_rows <- defaults$max_variant_rows %||% 5000
+  variant_block <- function(d, help_key, tsv_file) {
+    if (is.null(d$table)) return(n_md("*No variant in this list.*"))
+    capped <- d$total > d$shown
+    note <- c(
+      if (capped) sprintf("Showing the first %s of %s variants (sorted by position).",
+                          format(d$shown, big.mark = ","), format(d$total, big.mark = ",")),
+      if (!is.na(tsv_file) && nzchar(tsv_file))
+        sprintf("Complete list with full INFO: %s", tsv_file))
+    as_nodes(list(
+      help_node(help_key),
+      if (length(note) > 0L) n_md(paste0("*", paste(note, collapse = " "), "*")),
+      n_obj(dt_variants(d$table))))
+  }
+  variants_tabs <- lapply(c(combined_group_results, caller_results), function(res) {
+    vl <- tryCatch(variant_lists(res$metrics), error = function(e) {
+      cqi_log("Variant lists skipped for ", res$caller, ": ", conditionMessage(e),
+              level = "WARN", log_file = parent_log)
+      NULL
+    })
+    if (is.null(vl)) return(NULL)
+    miss <- variant_display(vl$missing, max_rows)
+    fnd  <- variant_display(vl$found, max_rows)
+    tsv  <- res$variant_tsv
+    tsv_of <- function(k) if (length(tsv) > 0L && !is.null(tsv[[k]])) tsv[[k]] else NA_character_
+    n_tab(res$caller, n_tabset_from(list(
+      n_tab(sprintf("Missing (FN): %s", format(miss$total, big.mark = ",")),
+            variant_block(miss, "missing", tsv_of("missing"))),
+      n_tab(sprintf("Found (TP + FP): %s", format(fnd$total, big.mark = ",")),
+            variant_block(fnd, "found", tsv_of("found"))))))
+  })
+  variants_nodes <- n_tabset_from(variants_tabs)
+
+  # ======================= Graphs ==========================================
+  group_of <- function(name) {
+    if (grepl("\\.SNV\\+INDEL$", name)) "SNV + INDEL"
+    else if (grepl("\\.SNV$", name)) "SNV"
+    else if (grepl("\\.INDEL$", name)) "INDEL"
+    else "Sample overview"
+  }
+  group_order <- c("SNV + INDEL", "SNV", "INDEL", "Sample overview")
+  graph_widgets <- function(res) {
+    pgs <- res$plotly_graphs
+    pgs <- pgs[!vapply(pgs, is.null, logical(1L))]
+    pgs <- pgs[!startsWith(names(pgs), "diagnostic.")]   # shown in QC & metrics
+    pgs
+  }
+  graphs_view_tabs <- list()
+  # all callers side by side
+  items <- list()
+  for (res in caller_results) {
+    for (nm in names(graph_widgets(res))) {
+      items[[length(items) + 1L]] <- list(group = group_of(nm),
+                                          widget = graph_widgets(res)[[nm]])
+    }
+  }
+  if (length(items) > 0L) {
+    graphs_view_tabs[[1L]] <- n_tab("All callers", n_md(
+      "*Every caller side by side; each chart title names its caller.*"),
+      n_tabset_from(lapply(group_order, function(g) {
+        sel <- Filter(function(it) identical(it$group, g), items)
+        if (length(sel) == 0L) return(NULL)
+        n_tab(g, n_obj(widget_grid(lapply(sel, `[[`, "widget"))))
+      })))
+  }
+  for (res in view_results) {
+    pgs <- graph_widgets(res)
+    if (length(pgs) == 0L) next
+    graphs_view_tabs[[length(graphs_view_tabs) + 1L]] <- n_tab(res$caller,
+      n_tabset_from(lapply(group_order, function(g) {
+        sel <- pgs[vapply(names(pgs), group_of, character(1L)) == g]
+        if (length(sel) == 0L) return(NULL)
+        n_tab(g, n_obj(widget_grid(unname(sel))))
+      })))
+  }
+  graphs_nodes <- if (length(graphs_view_tabs) > 0L) n_tabset_from(graphs_view_tabs) else
+    n_md("*No graphs were produced for this comparison.*")
+
+  # ======================= Methods and run log =============================
+  ref_path <- caller_results[[1L]]$ref_vcf_path %||% "(path not recorded)"
+  bed_path <- caller_results[[1L]]$bed_path
+  inputs_tab <- data.frame(
+    Role = c("Comparator (reference)", rep("VCF tested", length(caller_results))),
+    Name = c(tag, vapply(caller_results, function(res) res$caller, character(1L))),
+    Path = c(ref_path, vapply(caller_results, function(res)
+      res$sam_vcf_path %||% "(path not recorded)", character(1L))),
+    stringsAsFactors = FALSE)
+  settings_tab <- data.frame(
+    Setting = c("Genome build", "Genome FASTA", "bcftools", "BED",
+                "VAF comparison", "Precision-recall chart",
+                "Variant table rows (HTML)", "Config (YAML)", "Release"),
+    Value = c(
+      build,
+      if (nzchar(defaults$genome_fasta %||% "")) defaults$genome_fasta else "(none)",
+      defaults$bcftools_path %||% "bcftools",
+      if (is.null(bed_path)) "(none: all variants compared, TN-based metrics are NA)" else bed_path,
+      if (isFALSE(defaults$compare_vaf)) "disabled" else "automatic (only if a VAF is in both VCFs)",
+      if (isTRUE(defaults$pr_curve)) "shown" else "hidden (AUPRC is still reported)",
+      if (is.na(max_rows) || max_rows <= 0) "no cap" else format(max_rows, big.mark = ","),
+      if (nzchar(yaml_path)) yaml_path else "(none: built-in defaults)",
+      release),
+    stringsAsFactors = FALSE)
+  yaml_text <- if (nzchar(yaml_path) && file.exists(yaml_path)) {
+    paste(readLines(yaml_path, warn = FALSE), collapse = "\n")
+  } else NULL
+  methods_nodes <- as_nodes(list(
+    table_block("Inputs", inputs_tab, help = "methods_inputs"),
+    table_block("Resolved settings", settings_tab, help = "methods_settings"),
+    if (!is.null(yaml_text)) n_md("**YAML config used for defaults**"),
+    if (!is.null(yaml_text)) n_obj(htmltools::tags$pre(yaml_text))))
+
+  log_text <- if (!is.null(parent_log) && file.exists(parent_log)) {
+    paste(readLines(parent_log, warn = FALSE), collapse = "\n")
+  } else "(no run log)"
+
+  # ======================= Compose =========================================
+  head_node <- n_obj(htmltools::tags$div(class = "report-head",
+    htmltools::tags$div(class = "brand",
+      htmltools::tags$span(class = "brand-mark", "A"),
+      htmltools::tags$div(
+        htmltools::tags$div(class = "brand-title",
+                            sprintf("%s  vs  %s", sample, tag)),
+        htmltools::tags$div(class = "brand-meta",
+          sprintf("%s  -  build %s  -  %s", release, build,
+                  format(Sys.time(), "%Y-%m-%d %H:%M"))))),
+    htmltools::tags$div(class = "pills",
+      htmltools::tags$span(class = "pill", sprintf("%d VCF(s)", n_callers)))))
+
+  spec <- as_nodes(list(
+    head_node,
+    n_tabset_from(list(
+      n_tab("Overview", tab_help_node("overview"), overview_nodes),
+      n_tab("QC & metrics", tab_help_node("qc"), qc_nodes),
+      n_tab("Per-caller", tab_help_node("percaller"), compare_nodes),
+      n_tab("Variants", tab_help_node("variants"), variants_nodes),
+      n_tab("Graphs", tab_help_node("graphs"), graphs_nodes),
+      n_tab("Methods", tab_help_node("methods"), methods_nodes),
+      n_tab("Run", tab_help_node("run"), n_obj(htmltools::tags$pre(log_text)))
+    ))))
+  bundle <- bundle_from_spec(spec)
+
+  out_html <- file.path(results_dir,
+                        sprintf("%s.%s.%s.report.html", sample, tag, datefile))
+  html_path <- tryCatch(
+    render_quarto_report(bundle, out_html, log_file = parent_log),
+    error = function(e) {
+      cqi_log("Quarto HTML report failed: ", conditionMessage(e),
+              level = "WARN", log_file = parent_log)
+      NULL
+    })
+
+  # ---- PDF report --------------------------------------------------------
+  # Try LaTeX first (nicer output); fall back to native R PDF builder when
+  # no LaTeX engine is available (e.g. Windows without tectonic/TeX Live).
+  latex_engine <- detect_latex_engine()
+  pdf_path <- if (!is.null(latex_engine)) {
+    tryCatch(
+      write_pdf_report(sample, tag, caller_results, run_dir, datefile,
+                       defaults, parent_log, cmp_table,
+                       results_dir = results_dir),
+      error = function(e) {
+        cqi_log("LaTeX PDF failed (", conditionMessage(e),
+                ") -- falling back to native R PDF builder.", level = "WARN")
+        NULL
+      }
+    )
+  } else NULL
+
+  if (is.null(pdf_path)) {
+    pdf_path <- tryCatch(
+      write_pdf_report_native(sample, tag, caller_results, run_dir, datefile,
+                              defaults, parent_log, cmp_table,
+                              results_dir = results_dir),
+      error = function(e) {
+        cqi_log("Native PDF report failed: ", conditionMessage(e),
+                level = "WARN")
+        NULL
+      }
+    )
+    if (!is.null(pdf_path)) {
+      cqi_log("PDF report built with native R graphics (no LaTeX engine).",
+              log_file = parent_log)
+    }
+  }
+
+  invisible(list(html = html_path, pdf = pdf_path))
+}
+
+#' Tabset from a LIST of tabs (n_tabset() takes them as separate arguments)
+#' @noRd
+n_tabset_from <- function(tabs) do.call(n_tabset, unname(Filter(Negate(is.null), tabs)))
+
+# ---- Embedded Quarto template ---------------------------------------------
+# (raw strings: nothing inside needs escaping)
+
+#' Quarto document: reads bundle.rds and knits its Markdown
+#' @noRd
+.QMD_TEMPLATE <- r"---(---
+title: "AUGUR report"
+format:
+  html:
+    theme: default
+    embed-resources: true
+    page-layout: custom
+    toc: false
+    code-tools: false
+    include-in-header: head.html
+    include-after-body: tabs.html
+execute:
+  echo: false
+  warning: false
+  message: false
+params:
+  bundle: "bundle.rds"
+---
+
+<!--
+  AUGUR report template, embedded in R/report.R and written next to a
+  bundle.rds by render_quarto_report(). The report content is prepared in R:
+  `md` (Quarto Markdown with ::: {.panel-tabset} blocks and one R chunk per
+  object) and `objs` (htmlwidgets, DT tables, htmltools blocks). Fixed width
+  (1280 px): see head.html.
+-->
+
+```{r}
+#| label: load-bundle
+bundle <- readRDS(params$bundle)
+assign("OBJS", bundle$objs, envir = globalenv())
+```
+
+```{r}
+#| label: report
+#| results: asis
+cat(knitr::knit_child(text = bundle$md, envir = globalenv(), quiet = TRUE),
+    sep = "\n")
+```)---"
+
+#' <head> additions: dark theme, FIXED 1280 px layout, DataTables styling
+#' @noRd
+.QMD_HEAD <- r"---(<script>document.documentElement.setAttribute('data-bs-theme', 'dark');</script>
+<style>
+  :root {
+    --bg: #090d16; --surface: #0f172a; --surface-2: #151f32; --surface-3: #1e293b;
+    --fg: #e2e8f0; --muted: #94a3b8; --accent: #00d2ff; --border: #263449;
+    --stripe: rgba(30, 41, 59, .55); --hover: rgba(0, 210, 255, .08);
+    --page-width: 1280px;
+  }
+
+  /* ---- FIXED width: the page never reflows, a narrow window scrolls ------ */
+  html { overflow-x: auto; background: var(--bg) !important; }
+  body { background: var(--bg) !important; color: var(--fg);
+    min-width: calc(var(--page-width) + 40px);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #title-block-header { display: none; }
+  #quarto-content, main.content, #quarto-document-content {
+    width: var(--page-width) !important; min-width: var(--page-width) !important;
+    max-width: var(--page-width) !important;
+    margin: 0 auto !important; padding: 0 !important; display: block !important; }
+  h1, h2, h3, h4, h5 { color: #f1f5f9; border: 0; }
+  a { color: var(--accent); }
+  p, li { color: var(--fg); }
+
+  /* ---- header ----------------------------------------------------------- */
+  .report-head { display: flex; align-items: center; justify-content: space-between;
+    gap: 1rem; padding: 1rem 1.25rem; margin: .75rem 0 1rem;
+    border: 1px solid var(--border); border-radius: 14px;
+    background: linear-gradient(115deg, #111c31 0%, #0f172a 55%, #101d2d 100%); }
+  .brand { display: flex; align-items: center; gap: .9rem; }
+  .brand-mark { width: 2.6rem; height: 2.6rem; display: grid; place-items: center;
+    border-radius: .8rem; color: #04111a; font-weight: 900; font-size: 1.15rem;
+    background: linear-gradient(135deg, #00d2ff, #2563eb); }
+  .brand-title { font-size: 1.25rem; font-weight: 700; letter-spacing: -.02em; }
+  .brand-meta { color: var(--muted); font-size: .8rem; }
+  .pill { display: inline-block; border-radius: 999px; padding: .28rem .7rem; margin-left: .4rem;
+    border: 1px solid rgba(0,210,255,.25); background: rgba(0,210,255,.1);
+    color: var(--accent); font-size: .72rem; font-weight: 700; }
+
+  /* ---- tabs (Quarto .panel-tabset = Bootstrap nav-tabs) ------------------- */
+  .panel-tabset .nav-tabs { border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .panel-tabset .nav-link { color: var(--muted); font-weight: 600; font-size: .85rem; border: 0;
+    border-bottom: 2px solid transparent; background: transparent; }
+  .panel-tabset .nav-link:hover { color: #fff; }
+  .panel-tabset .nav-link.active { color: var(--accent); background: rgba(0,210,255,.06);
+    border-bottom-color: var(--accent); }
+  .panel-tabset .tab-content { padding: 1rem .25rem; border: 0; }
+  .panel-tabset .panel-tabset .nav-tabs { border-bottom: 1px solid var(--border); gap: .35rem; }
+  .panel-tabset .panel-tabset .nav-link { border: 1px solid var(--border); border-radius: 999px;
+    padding: .25rem .9rem; font-size: .78rem; background: var(--surface-3); }
+  .panel-tabset .panel-tabset .nav-link.active { color: #04111a; background: var(--accent);
+    border-color: var(--accent); }
+
+  /* ---- key figures: always 4 per row -------------------------------------- */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }
+  .kpi { background: linear-gradient(145deg, rgba(21,31,50,.96), rgba(15,23,42,.98));
+    border: 1px solid rgba(51,65,85,.72); border-left: 3px solid var(--accent);
+    padding: .85rem 1rem; border-radius: 14px; }
+  .kpi-label { font-size: .68rem; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .075em; font-weight: 700; }
+  .kpi-value { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 1.2rem;
+    font-weight: 700; margin-top: .3rem; color: #f8fafc; line-height: 1.2; }
+
+  /* ---- graphs: always 2 per row -------------------------------------------- */
+  .graphs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  .graph-card { min-width: 0; padding: .6rem; border: 1px solid var(--border);
+    border-radius: 14px; background: rgba(15,23,42,.85); }
+
+  /* ---- "How to read this table" ----------------------------------------------- */
+  p.tabhelp { margin: .2rem 0 .9rem; padding: 0 0 0 .7rem; max-width: 1100px;
+    font-size: .8rem; line-height: 1.45; color: var(--muted); border-left: 2px solid var(--border); }
+  details.howto { margin: .1rem 0 .6rem; font-size: .76rem; color: var(--muted); }
+  details.howto > summary { cursor: pointer; color: var(--muted); font-weight: 600; width: fit-content; }
+  details.howto > summary:hover { color: var(--accent); }
+  details.howto ul { margin: .3rem 0 0 1.1rem; padding: 0; max-width: 1100px; }
+  details.howto li { margin-bottom: .15rem; color: var(--muted); }
+
+  /* ---- DataTables: blend into the dark theme ------------------------------------
+     DT ships light-theme rules (white rows, dark text, light controls); these
+     !important overrides make every table follow the page colours. */
+  .dataTables_wrapper { color: var(--fg) !important; font-size: .82rem; }
+  .dataTables_wrapper .dataTables_length, .dataTables_wrapper .dataTables_filter,
+  .dataTables_wrapper .dataTables_info, .dataTables_wrapper .dataTables_paginate {
+    color: var(--muted) !important; }
+  table.dataTable, table.dataTable thead th, table.dataTable tbody td,
+  table.dataTable tfoot th { color: var(--fg) !important; background-color: transparent !important; }
+  table.dataTable { border-collapse: collapse !important; }
+  table.dataTable thead th { color: var(--muted) !important; font-size: .74rem;
+    text-transform: uppercase; letter-spacing: .04em;
+    border-bottom: 1px solid var(--border) !important; }
+  table.dataTable tbody td { border-top: 1px solid var(--border) !important; }
+  table.dataTable tbody tr { background-color: transparent !important; }
+  table.dataTable.stripe > tbody > tr.odd > *,
+  table.dataTable.display > tbody > tr.odd > * { background-color: var(--stripe) !important;
+    box-shadow: none !important; }
+  table.dataTable.order-column > tbody tr > .sorting_1,
+  table.dataTable.order-column > tbody tr > .sorting_2,
+  table.dataTable.order-column > tbody tr > .sorting_3 { background-color: transparent !important;
+    box-shadow: none !important; }
+  table.dataTable.hover > tbody > tr:hover > *,
+  table.dataTable.display > tbody > tr:hover > * { background-color: var(--hover) !important;
+    box-shadow: none !important; }
+  table.dataTable td.dataTables_empty { color: var(--muted) !important; }
+  div.dataTables_scrollHead, div.dataTables_scrollBody, div.dataTables_scroll,
+  div.dataTables_scrollHeadInner { background: transparent !important; border-color: var(--border) !important; }
+  div.dataTables_scrollBody { border-bottom: 1px solid var(--border) !important; }
+  /* inputs, selects, column filters (also the selectize dropdowns) */
+  .dataTables_wrapper input, .dataTables_wrapper select, .dataTables_wrapper .form-control,
+  .dataTables_wrapper .selectize-input, .dataTables_wrapper .selectize-dropdown,
+  .dataTables_wrapper .selectize-input input {
+    background: var(--surface-3) !important; color: var(--fg) !important;
+    border: 1px solid var(--border) !important; box-shadow: none !important; }
+  .dataTables_wrapper .selectize-dropdown .option:hover,
+  .dataTables_wrapper .selectize-dropdown .active { background: var(--hover) !important; color: var(--fg) !important; }
+  .dataTables_wrapper .noUi-target { background: var(--surface-3) !important; border-color: var(--border) !important; }
+  /* buttons + pagination */
+  .dt-buttons .dt-button, .dataTables_wrapper .dt-button {
+    background: var(--surface-3) !important; color: var(--fg) !important;
+    border: 1px solid var(--border) !important; border-radius: 6px !important;
+    background-image: none !important; box-shadow: none !important; }
+  .dt-buttons .dt-button:hover { background: var(--hover) !important; }
+  .dataTables_wrapper .dataTables_paginate .paginate_button {
+    color: var(--fg) !important; border: 1px solid transparent !important; background: transparent !important; }
+  .dataTables_wrapper .dataTables_paginate .paginate_button.current,
+  .dataTables_wrapper .dataTables_paginate .paginate_button:hover {
+    color: #04111a !important; background: var(--accent) !important; border-color: var(--accent) !important; }
+  .dataTables_wrapper .dataTables_paginate .paginate_button.disabled { color: var(--muted) !important; opacity: .5; }
+  /* sort arrows readable on dark */
+  table.dataTable thead .sorting:before, table.dataTable thead .sorting:after,
+  table.dataTable thead .sorting_asc:before, table.dataTable thead .sorting_asc:after,
+  table.dataTable thead .sorting_desc:before, table.dataTable thead .sorting_desc:after { color: var(--accent) !important; }
+
+  pre { background: var(--surface); color: var(--fg); border: 1px solid var(--border);
+        border-radius: 10px; padding: .8rem; max-height: 560px; overflow: auto; }
+</style>)---"
+
+#' Redraw Plotly / DataTables widgets when a hidden tab is shown
+#' @noRd
+.QMD_TABS <- r"---(<script>
+// Widgets rendered inside a hidden tab have no width: redraw them when the
+// tab is shown (Plotly charts and DataTables).
+document.addEventListener('shown.bs.tab', function (ev) {
+  var sel = ev.target.getAttribute('data-bs-target') || ev.target.getAttribute('href');
+  var pane = sel ? document.querySelector(sel) : null;
+  if (!pane) return;
+  if (window.Plotly) {
+    pane.querySelectorAll('.js-plotly-plot').forEach(function (el) {
+      try { Plotly.Plots.resize(el); } catch (e) {}
+    });
+  }
+  if (window.jQuery && jQuery.fn && jQuery.fn.dataTable) {
+    jQuery(pane).find('table.dataTable').each(function () {
+      try { jQuery(this).DataTable().columns.adjust(); } catch (e) {}
+    });
+  }
+  window.dispatchEvent(new Event('resize'));
+});
+</script>)---"

@@ -69,7 +69,7 @@ defaults:
   genome_build: GRC37
   genome_fasta: data/REF/hg19.fa
   bcftools_path: bcftools
-  release: AUGUR 1.7.0
+  release: AUGUR 1.8.0
   run_dir: data
   genes: data/genes.bed
   results_dir: results

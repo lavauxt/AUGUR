@@ -1,7 +1,7 @@
 Package: AUGUR
 Type: Package
 Title: Assessment of Unmatched Genomic Units vs Reference
-Version: 1.7.0
+Version: 1.8.0
 Date: 2026-11-21
 Authors@R: person("AUGUR", "team", email = "augur@example.org", role = c("aut", "cre"))
 Description: AUGUR compares one or several sample VCFs to ONE comparator

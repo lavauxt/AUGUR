@@ -65,16 +65,29 @@ test_that("render_quarto_report degrades gracefully without Quarto", {
   expect_null(res)
 })
 
-test_that("the Quarto template ships with the package", {
-  d <- system.file("quarto", package = "AUGUR")
-  expect_true(nzchar(d))
-  for (f in c("report.qmd", "head.html", "tabs.html")) {
-    expect_true(file.exists(file.path(d, f)), info = f)
-  }
+test_that("the Quarto template is embedded in the R code and written on demand", {
+  # no inst/quarto folder: the three files are R strings
+  expect_true(is.character(AUGUR:::.QMD_TEMPLATE) && nzchar(AUGUR:::.QMD_TEMPLATE))
+  expect_true(is.character(AUGUR:::.QMD_HEAD) && nzchar(AUGUR:::.QMD_HEAD))
+  expect_true(is.character(AUGUR:::.QMD_TABS) && nzchar(AUGUR:::.QMD_TABS))
+  expect_equal(system.file("quarto", package = "AUGUR"), "")
+
+  d <- tempfile(); dir.create(d)
+  files <- AUGUR:::write_quarto_template(d)
+  expect_equal(basename(files), c("report.qmd", "head.html", "tabs.html"))
+  expect_true(all(file.exists(files)))
+
   qmd <- readLines(file.path(d, "report.qmd"))
+  expect_equal(qmd[1L], "---")                    # YAML front matter first
   expect_true(any(grepl("embed-resources: true", qmd, fixed = TRUE)))
+  expect_true(any(grepl("include-in-header: head.html", qmd, fixed = TRUE)))
+  expect_true(any(grepl("include-after-body: tabs.html", qmd, fixed = TRUE)))
   expect_true(any(grepl("knit_child", qmd, fixed = TRUE)))
-  expect_true(any(grepl("bundle", qmd, fixed = TRUE)))
+  expect_true(any(grepl("bundle.rds", qmd, fixed = TRUE)))
+  expect_match(paste(readLines(file.path(d, "head.html")), collapse = "\n"),
+               "<style>", fixed = TRUE)
+  expect_match(paste(readLines(file.path(d, "tabs.html")), collapse = "\n"),
+               "shown.bs.tab", fixed = TRUE)
 })
 
 test_that("a bundle renders to a self-contained HTML report (needs Quarto)", {

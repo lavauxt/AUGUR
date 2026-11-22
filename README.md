@@ -117,8 +117,9 @@ reflows; a narrow window scrolls horizontally). Tabs: **Overview**,
 **QC & metrics**, **Per-caller**, **Variants**, **Graphs**, **Methods**, **Run**.
 
 * Every table is a searchable / sortable / exportable **DataTable** styled for
-  the dark theme, and each one has a collapsible **"How to read this table"**
-  guide (what the columns mean and how to judge the numbers).
+  the dark theme. Every tab opens with a 1-2 line guide on how to read it, and
+  each table has a short collapsible **"How to read this table"** note (3 lines
+  at most).
 * **Variants** lists, per caller (and per combined group), two VCF-layout
   tables (`Type`, `CHROM POS ID REF ALT QUAL FILTER INFO`, plus `FORMAT` and
   the sample column when present):
@@ -337,23 +338,13 @@ AUGUR/
 ├── README.md                         ← this file
 ├── REVIEW.md                         ← code review + refactor notes
 ├── run_example.R                     ← devtools::load_all() + augur() runner
-├── R/
-│   ├── augur.R                       ← augur(vcfs, reference, ...) top-level entry point + print.augur_result
-│   ├── direct.R                      ← direct mode: list of VCFs vs ONE comparator, no YAML
-│   ├── utils.R                       ← YAML registry, caller discovery, GRC37/38
-│   ├── vcf_ops.R                     ← VCF read/write, bcftools index, caller detect
-│   ├── metrics.R                     ← per-(type, caller) metrics + aggregate + NPV/PPV/FPR/FNR/DOR
-│   ├── extra_metrics.R               ← MCC / Jaccard, AUPRC, Ti/Tv, GT concordance, optional VAF comparison
-│   ├── graphs.R                      ← native R PDF graphs + Plotly widgets (Venn/PR/VAF/histograms)
-│   ├── cqi.R                         ← run_cqi() / cqi_cli() engine
-│   ├── variant_tables.R              ← missing / found variant lists (VCF layout) + TSV export
-│   ├── report_quarto.R               ← report content (spec tree) + Quarto rendering
-│   └── report.R                      ← shared tables/charts + rmarkdown / native PDF
+├── R/                                ← 5 files
+│   ├── augur.R                       ← augur() entry point, direct mode (VCF list vs comparator), engine (process_caller, run_cqi, cqi_cli)
+│   ├── utils.R                       ← YAML registry + config resolution, caller discovery, BED, VCF read/filter/write (vcfR)
+│   ├── metrics.R                     ← confusion-matrix metrics, MCC / AUPRC / Ti/Tv / GT / optional VAF, missing + found variant lists
+│   ├── graphs.R                      ← native R PDF graphs + Plotly widgets
+│   └── report.R                      ← tables, Quarto HTML report (the Quarto files are embedded here as strings), PDF reports
 ├── inst/config.yaml                  ← DEFAULT config (augur(config_path = "config.yaml") falls back to it)
-├── inst/quarto/
-│   ├── report.qmd                    ← Quarto template of the HTML report
-│   ├── head.html                     ← dark theme CSS
-│   └── tabs.html                     ← resize hook for widgets in hidden tabs
 ├── inst/extdata/
 │   └── REF.yaml                      ← YAML schema template
 └── data/

@@ -262,8 +262,8 @@ test_that("subset_vcf_by_keys keeps only listed variants", {
 })
 
 test_that("cqi_cli prints help and release note", {
-  expect_output(cqi_cli(c("--help")), "AUGUR 1.7.0")
-  expect_output(cqi_cli(c("--release")), "AUGUR 1.7.0")
+  expect_output(cqi_cli(c("--help")), "AUGUR 1.8.0")
+  expect_output(cqi_cli(c("--release")), "AUGUR 1.8.0")
   expect_error(cqi_cli(c()), "No run directory")
 })
 

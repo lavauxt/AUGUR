@@ -488,7 +488,7 @@ write_graphs <- function(ref_split, sam_split, out_dir, sample, tag,
   # The PR curve is OFF by default (`pr_curve = TRUE` to draw it); it uses the
   # post-filter, post-norm sample VCF for the QUAL sweep. There is no ROC
   # curve: a one-VCF-vs-one-reference comparison has no well-defined negative
-  # class (see pr_sweep() in extra_metrics.R).
+  # class (see pr_sweep() in metrics.R).
   for (vtype in c("SNV", "INDEL")) {
     ref_keys <- variant_keys(ref_split[[vtype]])
     sam_t    <- sam_split[[vtype]]

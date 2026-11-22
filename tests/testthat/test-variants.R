@@ -145,21 +145,38 @@ test_that("the precision-recall chart is opt-in", {
 })
 
 test_that("the HTML layout is fixed-width (no responsive reflow)", {
-  css <- paste(readLines(system.file("quarto", "head.html", package = "AUGUR")),
-               collapse = "\n")
+  css <- AUGUR:::.QMD_HEAD
   expect_match(css, "--page-width: 1280px", fixed = TRUE)
   expect_false(grepl("@media", css, fixed = TRUE))
   expect_false(grepl("auto-fit", css, fixed = TRUE))
-  qmd <- paste(readLines(system.file("quarto", "report.qmd", package = "AUGUR")),
-               collapse = "\n")
-  expect_match(qmd, "page-layout: custom", fixed = TRUE)
+  expect_match(AUGUR:::.QMD_TEMPLATE, "page-layout: custom", fixed = TRUE)
 })
 
-test_that("DataTables are styled for the dark theme", {
-  css <- paste(readLines(system.file("quarto", "head.html", package = "AUGUR")),
-               collapse = "\n")
+test_that("DataTables and guides are styled for the dark theme", {
+  css <- AUGUR:::.QMD_HEAD
   for (sel in c("table.dataTable", ".dataTables_wrapper", ".dt-button",
-                "paginate_button", "details.howto")) {
+                "paginate_button", "details.howto", "p.tabhelp")) {
     expect_match(css, sel, fixed = TRUE, info = sel)
+  }
+})
+
+test_that("every top-level tab has a very short guide (3-4 lines at most)", {
+  tabs <- c("overview", "qc", "percaller", "variants", "graphs", "methods", "run")
+  expect_setequal(names(AUGUR:::.TAB_HELP), tabs)
+  for (k in tabs) {
+    txt <- AUGUR:::.TAB_HELP[[k]]
+    expect_lte(nchar(txt), 260L)               # ~ 2 lines at the 1100 px guide width
+    node <- AUGUR:::tab_help_node(k)
+    expect_equal(node$type, "obj")
+    expect_match(as.character(node$obj), 'class="tabhelp"', fixed = TRUE)
+  }
+  expect_null(AUGUR:::tab_help_node("nope"))
+})
+
+test_that("table guides stay short too", {
+  for (k in names(AUGUR:::.HELP)) {
+    h <- AUGUR:::.HELP[[k]]
+    expect_lte(length(h), 3L, label = k)
+    expect_lte(sum(nchar(h)), 400L, label = k)  # about 3-4 lines
   }
 })
