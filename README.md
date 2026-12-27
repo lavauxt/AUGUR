@@ -1,3 +1,13 @@
+<p align="center">
+  <img src="assets/logo.png" alt="AUGUR logo" width="350"/>
+</p>
+
+<h1 align="center">AUGUR</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="GPL-3 License"/>
+</p>
+
 # AUGUR — Assessment of Unmatched Genomic Units vs Reference
 
 AUGUR compares **one or several sample VCFs to ONE comparator** (a truth /
